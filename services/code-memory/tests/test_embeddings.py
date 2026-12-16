@@ -77,15 +77,17 @@ async def test_embed_rejects_empty_input() -> None:
 
 
 async def test_embed_handles_api_errors_without_leaking_key() -> None:
-    import httpx2
+    import httpx
     import openai
 
     provider = _provider()
     provider._client = AsyncMock()
-    request = httpx2.Request("POST", "http://unsloth:8000/v1/embeddings")
-    response = httpx2.Response(401, request=request)
+    request = httpx.Request("POST", "http://unsloth:8000/v1/embeddings")
+    response = httpx.Response(401, request=request)
     provider._client.embeddings.create.side_effect = openai.APIStatusError(
-        "bad", response=response, body=None
+        "bad",
+        response=response,  # type: ignore[arg-type]
+        body=None,
     )
 
     with pytest.raises(EmbeddingError) as exc_info:
@@ -95,13 +97,15 @@ async def test_embed_handles_api_errors_without_leaking_key() -> None:
 
 
 async def test_embed_handles_timeout() -> None:
-    import httpx2
+    import httpx
     import openai
 
     provider = _provider()
     provider._client = AsyncMock()
-    request = httpx2.Request("POST", "http://unsloth:8000/v1/embeddings")
-    provider._client.embeddings.create.side_effect = openai.APITimeoutError(request)
+    request = httpx.Request("POST", "http://unsloth:8000/v1/embeddings")
+    provider._client.embeddings.create.side_effect = openai.APITimeoutError(
+        request  # type: ignore[arg-type]
+    )
 
     with pytest.raises(EmbeddingError, match="timed out"):
         await provider.embed(["hello"])

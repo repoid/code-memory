@@ -83,6 +83,37 @@ async def test_embedding_diagnostic_tool() -> None:
     assert "0.1" not in rendered  # no raw vectors
 
 
+async def test_embedding_diagnostic_sanitized_error() -> None:
+    from code_memory.embeddings import EmbeddingError
+
+    provider = AsyncMock()
+    provider.embed.side_effect = EmbeddingError("embedding request timed out")
+    mcp = create_app(_settings())
+    with _patched_dependencies(embeddings=provider):
+        async with Client(mcp) as client:
+            result = await client.call_tool("embedding_diagnostic", {})
+
+    data = result.data if hasattr(result, "data") else result.structured_content
+    assert data["status"] == "error"
+    assert data["error_type"] == "EmbeddingError"
+    assert data["message"] == "embedding request timed out"
+
+
+async def test_embedding_diagnostic_unexpected_error_is_generic() -> None:
+    provider = AsyncMock()
+    provider.embed.side_effect = ValueError("internal state leaked-secret-value")
+    mcp = create_app(_settings())
+    with _patched_dependencies(embeddings=provider):
+        async with Client(mcp) as client:
+            result = await client.call_tool("embedding_diagnostic", {})
+
+    data = result.data if hasattr(result, "data") else result.structured_content
+    assert data["status"] == "error"
+    assert data["error_type"] == "ValueError"
+    assert "leaked-secret-value" not in str(data)
+    assert "internal state" not in str(data)
+
+
 async def test_health_routes() -> None:
     from starlette.testclient import TestClient
 

@@ -26,17 +26,20 @@ class QdrantDatabase:
         """Verify Qdrant is reachable and report configured collection status.
 
         Does not create collections; missing collections are reported, not fixed.
+        HTTP 404 means the collection does not exist; any other lookup failure
+        propagates so dependency readiness is degraded.
         """
         await self._client.get_collections()
         collection_status: dict[str, str] = {}
         for name in self._collections:
             try:
                 await self._client.get_collection(collection_name=name)
-                collection_status[name] = "present"
-            except UnexpectedResponse:
+            except UnexpectedResponse as exc:
+                if exc.status_code != 404:
+                    raise
                 collection_status[name] = "missing"
-            except Exception:  # noqa: BLE001
-                collection_status[name] = "error"
+            else:
+                collection_status[name] = "present"
         logger.info(
             "Qdrant connectivity check passed; collections: %s",
             ", ".join(f"{name}={status}" for name, status in collection_status.items()),

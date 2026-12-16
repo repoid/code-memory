@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from typing import Any
 
 from code_memory.config import Settings
@@ -9,8 +10,12 @@ from code_memory.health import HealthChecker
 
 logger = logging.getLogger(__name__)
 
-STARTUP_RETRY_ATTEMPTS = 30
+# Startup retry policy. Each dependency check is individually bounded so a
+# single slow dependency cannot stall the loop; the overall deadline bounds
+# total startup time regardless of check durations.
+DEPENDENCY_CHECK_TIMEOUT_SECONDS = 10.0
 STARTUP_RETRY_INTERVAL_SECONDS = 5.0
+STARTUP_DEADLINE_SECONDS = 180.0
 
 
 class Application:
@@ -48,8 +53,34 @@ class Application:
             dimensions=settings.embedding_dimensions,
         )
 
+        try:
+            await self._verify_dependencies()
+        except BaseException:
+            await self._shutdown_quietly()
+            raise
+
+        self._started = True
+        logger.info("Application started; all dependencies verified")
+
+    async def _check_dependency(self, name: str, client: Any) -> None:
+        try:
+            await asyncio.wait_for(client.check(), timeout=DEPENDENCY_CHECK_TIMEOUT_SECONDS)
+        except TimeoutError:
+            raise RuntimeError(
+                f"Dependency check for {name} timed out after {DEPENDENCY_CHECK_TIMEOUT_SECONDS}s"
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Dependency check failed for {name}: {type(exc).__name__}"
+            ) from None
+
+    async def _verify_dependencies(self) -> None:
+        deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
+        attempt = 0
         failures: list[str] = []
-        for attempt in range(1, STARTUP_RETRY_ATTEMPTS + 1):
+
+        while True:
+            attempt += 1
             failures = []
             for name, client in (
                 ("postgres", self.postgres),
@@ -57,39 +88,37 @@ class Application:
                 ("qdrant", self.qdrant),
                 ("embeddings", self.embeddings),
             ):
+                if client is None:
+                    continue
                 try:
-                    await client.check()
-                except Exception as exc:  # noqa: BLE001
-                    if name not in failures:
-                        failures.append(name)
-                    logger.warning(
-                        "Dependency check failed for %s (attempt %d/%d): %s",
-                        name,
-                        attempt,
-                        STARTUP_RETRY_ATTEMPTS,
-                        type(exc).__name__,
-                    )
+                    await self._check_dependency(name, client)
+                except RuntimeError as exc:
+                    failures.append(name)
+                    logger.warning("Startup check (attempt %d): %s", attempt, exc)
 
             if not failures:
+                return
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            if attempt < STARTUP_RETRY_ATTEMPTS:
-                await asyncio.sleep(STARTUP_RETRY_INTERVAL_SECONDS)
+            await asyncio.sleep(min(STARTUP_RETRY_INTERVAL_SECONDS, remaining))
 
-        if failures:
+        raise RuntimeError("Required dependencies unreachable at startup: " + ", ".join(failures))
+
+    async def _shutdown_quietly(self) -> None:
+        """Close partially initialized clients without masking the original error."""
+        try:
             await self.shutdown()
-            raise RuntimeError(
-                "Required dependencies unreachable at startup: " + ", ".join(failures)
-            )
-
-        self._started = True
-        logger.info("Application started; all dependencies verified")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Error during cleanup: %s", type(exc).__name__)
 
     async def shutdown(self) -> None:
         self._started = False
         for client in (self.embeddings, self.qdrant, self.redis, self.postgres):
             if client is not None:
                 try:
-                    await client.close()
+                    await asyncio.wait_for(client.close(), timeout=10.0)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Error closing %s: %s", type(client).__name__, type(exc).__name__

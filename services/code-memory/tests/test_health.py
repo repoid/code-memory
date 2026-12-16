@@ -72,12 +72,84 @@ async def test_startup_fails_when_dependency_unreachable() -> None:
     ):
         application = app_module.Application(_settings())
         with (
-            patch.object(app_module, "STARTUP_RETRY_ATTEMPTS", 2),
+            patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.0),
             patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0),
             pytest.raises(RuntimeError, match="qdrant"),
         ):
             await application.startup()
     assert application.started is False
+
+
+async def test_startup_check_timeout_is_bounded() -> None:
+    import asyncio
+
+    import code_memory.application as app_module
+
+    closed: list[str] = []
+
+    class HangingClient(FakeClient):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        async def check(self) -> dict[str, bool]:
+            await asyncio.sleep(30)
+            return {"ok": True}
+
+        async def close(self) -> None:
+            closed.append(self.name)
+
+    with (
+        patch.object(app_module, "PostgresDatabase", lambda url: HangingClient("postgres")),
+        patch.object(app_module, "RedisDatabase", lambda url: HangingClient("redis")),
+        patch.object(app_module, "QdrantDatabase", lambda *a, **k: HangingClient("qdrant")),
+        patch.object(
+            app_module, "UnslothEmbeddingProvider", lambda **k: HangingClient("embeddings")
+        ),
+        patch.object(app_module, "DEPENDENCY_CHECK_TIMEOUT_SECONDS", 0.05),
+        patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.3),
+        pytest.raises(RuntimeError, match="unreachable"),
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    assert application.started is False
+    assert set(closed) == {"postgres", "redis", "qdrant", "embeddings"}
+
+
+async def test_startup_cancellation_closes_partial_clients() -> None:
+    import asyncio
+
+    import code_memory.application as app_module
+
+    closed: list[str] = []
+
+    class CancellingClient(FakeClient):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        async def check(self) -> dict[str, bool]:
+            raise asyncio.CancelledError
+
+        async def close(self) -> None:
+            closed.append(self.name)
+
+    with (
+        patch.object(app_module, "PostgresDatabase", lambda url: CancellingClient("postgres")),
+        patch.object(app_module, "RedisDatabase", lambda url: CancellingClient("redis")),
+        patch.object(app_module, "QdrantDatabase", lambda *a, **k: CancellingClient("qdrant")),
+        patch.object(
+            app_module, "UnslothEmbeddingProvider", lambda **k: CancellingClient("embeddings")
+        ),
+    ):
+        application = app_module.Application(_settings())
+        with pytest.raises(asyncio.CancelledError):
+            await application.startup()
+
+    assert application.started is False
+    assert set(closed) == {"postgres", "redis", "qdrant", "embeddings"}
 
 
 async def test_startup_and_shutdown_order() -> None:

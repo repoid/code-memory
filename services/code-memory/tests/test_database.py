@@ -89,3 +89,63 @@ async def test_qdrant_check_unreachable() -> None:
         db = QdrantDatabase("http://qdrant:6333")
         with pytest.raises(OSError):
             await db.check()
+
+
+def _unexpected_response(status_code: int) -> Exception:
+    from httpx import Headers
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    return UnexpectedResponse(
+        status_code=status_code,
+        reason_phrase="Error",
+        content=b"{}",
+        headers=Headers(),
+    )
+
+
+async def test_qdrant_404_reports_missing() -> None:
+    with patch("code_memory.database.qdrant.AsyncQdrantClient") as mock_client:
+        client = AsyncMock()
+        mock_client.return_value = client
+        client.get_collection.side_effect = _unexpected_response(404)
+
+        db = QdrantDatabase("http://qdrant:6333", collections=("code_chunks",))
+        result = await db.check()
+        assert result == {"collections": {"code_chunks": "missing"}}
+
+
+async def test_qdrant_500_does_not_mean_missing() -> None:
+    with patch("code_memory.database.qdrant.AsyncQdrantClient") as mock_client:
+        client = AsyncMock()
+        mock_client.return_value = client
+        client.get_collection.side_effect = _unexpected_response(500)
+
+        db = QdrantDatabase("http://qdrant:6333", collections=("code_chunks",))
+        with pytest.raises(Exception) as exc_info:
+            await db.check()
+        assert getattr(exc_info.value, "status_code", None) == 500
+
+
+async def test_qdrant_unexpected_lookup_error_propagates() -> None:
+    with patch("code_memory.database.qdrant.AsyncQdrantClient") as mock_client:
+        client = AsyncMock()
+        mock_client.return_value = client
+        client.get_collection.side_effect = ValueError("corrupt response")
+
+        db = QdrantDatabase("http://qdrant:6333", collections=("code_chunks",))
+        with pytest.raises(ValueError):
+            await db.check()
+
+
+async def test_qdrant_unexpected_lookup_error_degrades_readiness() -> None:
+    from code_memory.health import HealthChecker
+
+    with patch("code_memory.database.qdrant.AsyncQdrantClient") as mock_client:
+        client = AsyncMock()
+        mock_client.return_value = client
+        client.get_collection.side_effect = ValueError("corrupt response")
+
+        db = QdrantDatabase("http://qdrant:6333", collections=("code_chunks",))
+        report = await HealthChecker(qdrant=db).readiness()
+        assert report["status"] == "degraded"
+        assert report["dependencies"]["qdrant"]["status"] == "error"

@@ -10,6 +10,7 @@ from starlette.responses import JSONResponse, Response
 
 from code_memory.application import Application
 from code_memory.config import Settings
+from code_memory.embeddings import EmbeddingError
 
 logger = logging.getLogger(__name__)
 
@@ -63,12 +64,16 @@ def create_app(settings: Settings) -> FastMCP:
         started = time.monotonic()
         try:
             result = await provider.embed([DIAGNOSTIC_TEXT])
+        except EmbeddingError as exc:
+            # EmbeddingError messages are sanitized at the provider boundary.
+            logger.error("Embedding diagnostic failed: %s", exc)
+            return {"status": "error", "error_type": type(exc).__name__, "message": str(exc)}
         except Exception as exc:  # noqa: BLE001 - never leak credentials or payloads
             logger.error("Embedding diagnostic failed: %s", type(exc).__name__)
             return {
                 "status": "error",
                 "error_type": type(exc).__name__,
-                "message": str(exc)[:200],
+                "message": "Embedding request failed unexpectedly; see service logs",
             }
 
         return {
