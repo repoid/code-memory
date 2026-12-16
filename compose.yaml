@@ -1,0 +1,160 @@
+name: code-memory-stack
+
+services:
+
+  code-memory:
+    build:
+      context: ./services/code-memory
+      dockerfile: Dockerfile
+
+    image: local/code-memory:dev
+    container_name: code-memory
+    restart: unless-stopped
+    init: true
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      unsloth:
+        condition: service_started
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      APP_ENV: production
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8000
+
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+      REDIS_URL: redis://redis:6379/0
+
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+
+      QDRANT_CODE_COLLECTION: code_chunks
+      QDRANT_MEMORY_COLLECTION: agent_memories
+      QDRANT_DOCS_COLLECTION: documentation_chunks
+
+      EMBEDDING_BASE_URL: http://unsloth:8000/v1
+      EMBEDDING_API_KEY: ${UNSLOTH_API_KEY}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL}
+
+      WORKSPACE_ROOT: /repos
+
+      INDEXING_BATCH_SIZE: 8
+      INDEXING_WORKERS: 1
+
+    volumes:
+      - ${WORKSPACE_ROOT}:/repos:ro
+      - ./data/logs:/app/logs
+      - ./config:/app/config:ro
+
+    networks:
+      - memory-net
+
+  postgres:
+    image: postgres:19-alpine
+    container_name: code-memory-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - memory-net
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: code-memory-qdrant
+    restart: unless-stopped
+
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+      - ./data/qdrant-snapshots:/qdrant/snapshots
+
+    ports:
+      - "127.0.0.1:6333:6333"
+
+    networks:
+      - memory-net
+
+  redis:
+    image: redis:8-alpine
+    container_name: code-memory-redis
+    restart: unless-stopped
+
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - ${REDIS_MAX_MEMORY}
+      - --maxmemory-policy
+      - noeviction
+
+    volumes:
+      - ./data/redis:/data
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - memory-net
+
+  unsloth:
+    image: code-memory/unsloth-vulkan:b13171
+    build:
+      context: ./services/unsloth-vulkan
+      dockerfile: Dockerfile
+    container_name: code-memory-unsloth
+    restart: unless-stopped
+
+    ipc: host
+
+    environment:
+      JUPYTER_PASSWORD: ${JUPYTER_PASSWORD}
+
+    ports:
+      - "127.0.0.1:9999:8888"
+      - "127.0.0.1:9000:8000"
+
+    volumes:
+      - ./data/unsloth/workspace:/workspace
+      - ./data/unsloth/host:/workspace/host
+      - ./data/unsloth/huggingface:/workspace/.cache/huggingface
+      - ./data/unsloth/studio:/opt/unsloth-studio
+
+    devices:
+      - /dev/dri:/dev/dri
+
+    networks:
+      - memory-net
+
+networks:
+  memory-net:
+    driver: bridge

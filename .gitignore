@@ -1,0 +1,67 @@
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# Runtime data and persistent volumes
+data/
+logs/
+*.log
+*.pid
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+dist/
+build/
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Model and ML artifacts
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.model
+models/
+checkpoints/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# IDEs and editors
+.idea/
+.vscode/
+.cursor/
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+
