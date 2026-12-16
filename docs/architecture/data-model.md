@@ -127,6 +127,26 @@ existing, second row, alias, or sharing mechanism anywhere in this contract.
    Raw database exceptions are never exposed through the service API — callers receive
    only the structured idempotent-success or conflict result.
 
+**Project-context boundary.** "The caller's authorized project context" in this
+contract means an **explicitly supplied project identity/context**, and nothing more:
+
+1. **Explicit project context.** Every registry operation receives an explicit project
+   identity. There is no implicit project selection, no filesystem-based project
+   inference, and no cross-project fallback (consistent with the isolation layers in
+   ownership-and-isolation.md).
+2. **Data isolation.** A repository operation never returns another project's
+   repository record, metadata, or any other project-owned data. The different-project
+   conflict response remains exactly as specified above.
+3. **No authentication/authorization enforcement in this milestone.** This contract
+   does not define or implement caller authentication or project-membership
+   authorization. Supplying a `project_id` is a scoping parameter for the operation,
+   **not** proof that the caller is authorized to access that project — consistent with
+   the OQ-1 boundary (session identity is an opaque, unauthenticated string; authN is
+   deferred to CM-03). OQ-1 is not expanded here.
+4. **Future boundary.** Actual caller authentication and authorization enforcement
+   require a separate owner-approved design decision. No such mechanism is introduced,
+   authorized, or decided by this contract.
+
 This contract applies to **remote-backed** repositories only. Local-only repository
 identity (no remote) is a separate, unapproved proposal — see the OQ-9 section below;
 its duplicate semantics are deliberately not merged into this contract.

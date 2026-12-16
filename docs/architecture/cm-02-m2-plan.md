@@ -68,8 +68,8 @@ approval.** Ordered so each step is independently reviewable and testable.
   `WORKSPACE_ROOT`.
 - Remote-backed registration implements the duplicate-registration contract in
   data-model.md §2 exactly: same-project duplicate → idempotent return of the existing
-  row, unchanged, only within the caller's authorized project context (no overwrite of
-  `local_path`/metadata); different-project duplicate → structured
+  row, unchanged, only within the caller's explicitly supplied project context (no
+  overwrite of `local_path`/metadata); different-project duplicate → structured
   `repository_identity_conflict` identifying only the caller-submitted canonical
   identity — no existing `project_id`, owning project, record, or metadata disclosed,
   and no ownership disclosure or cross-project data retrieval (the existing row is
@@ -85,7 +85,10 @@ approval.** Ordered so each step is independently reviewable and testable.
   unapproved (OQ-9 pending)**: implement behind the approved scheme only, and keep its
   tests out of the remote-backed registration contract above.
 - Isolation helpers: resolve `(project, repository)` from explicit identity; error on
-  unknown/ambiguous identity. No filesystem auto-discovery.
+  unknown/ambiguous identity. No filesystem auto-discovery. Per the project-context
+  boundary in data-model.md §2: the explicit `project_id` scopes the operation but is
+  not proof of caller authorization — no authN/authZ is defined or implemented in M2
+  (OQ-1 boundary, authN deferred to CM-03).
 - Tests: unit + integration (testcontainers or compose-backed) covering:
   - same-project duplicate registration returns the existing record unchanged;
   - different-project duplicate registration returns a structured identity conflict
