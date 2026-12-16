@@ -73,6 +73,55 @@ scope ambiguity for retrieval, isolation, and Qdrant reconciliation. If the owne
 requires one remote repository shared across projects, that is a redesign (tracked as
 OQ-11), **not** a relaxation of this uniqueness constraint.
 
+**Local-only repository identity (proposed — pending owner approval, OQ-9)**. A
+repository with no remote (`remote_url IS NULL`) cannot derive a `canonical_key` from
+remote identity, and a path-derived key (`local:<workspace-relative-path-hash>`) is
+**rejected**: it conflicts with the relocation invariant, because moving the checkout
+changes its derived identity and fragments history. The proposed design is a
+**path-independent persistent identity generated once at registration**:
+
+1. **Generation.** At registration of a remote-less repository, the service generates a
+   random opaque token (UUIDv7 hex, 32 chars) and stores `canonical_key =
+   'local:<token>'`. The token is not derived from the path, remote URL, name, or
+   content. The `local:` prefix is reserved: normalized remote keys are validated to
+   never begin with it, so a synthesized key can never collide with a remote-derived one.
+2. **Persistence and reuse.** The key is persisted in `repositories.canonical_key`
+   (the existing global unique constraint applies unchanged) and is never recomputed.
+   Reading, retrieval, and reconciliation all use the stored value.
+3. **Relocation.** Moving or re-cloning the checkout updates `local_path` only.
+   Identity is path-independent by construction, so relocation cannot change it.
+4. **Duplicate registration.** Two registrations of the same physical checkout would
+   generate two different tokens, so the unique constraint alone does not prevent
+   logical duplicates. The proposed prevention mechanism is an optional **identity
+   marker file** `<checkout-root>/.code-memory` (small JSON: `canonical_key`,
+   `registered_at`, instance fingerprint), written into the checkout's working tree at
+   registration and never committed (operators should add it to `.gitignore`). On
+   registration the service looks for a marker at the target path:
+   - marker present and its key exists in the registry → idempotent: return the existing
+     registration (this is also how relocation is recognized — new `local_path`, same
+     key);
+   - marker present but its key is **not** in the registry → fail closed: reject with
+     "marker references an unknown registration"; never silently create a new
+     repository;
+   - no marker (e.g. fresh `git clone`, marker never written) → registration cannot
+     prove identity automatically; it requires either an explicitly supplied previous
+     `canonical_key` (re-registering a known repository, which rewrites the marker) or
+     an explicit operator confirmation that a **new** registration is intended. Silent
+     duplication is impossible at the key level; physical duplication requires an
+     explicit operator decision.
+5. **Marker file considerations.** The marker is small, secret-free JSON with default
+   file permissions; it travels with `cp`/archive copies of the checkout — a copy is
+   then recognized as the same identity and its registration is reused or rejected per
+   the rules above (intentional: a copy is not a new repository); it is lost on fresh
+   clones (untracked file) and on workspace wipes. If the marker is lost while the
+   registry row survives, the operator re-registers with the explicit key and the marker
+   is rewritten; if both are lost, the repository is genuinely unknown to the registry
+   and only an explicit new registration (or administrative recovery from a backup) can
+   re-establish it — the service never invents identity silently.
+6. **Status.** Design proposal only. No registration logic is implemented in CM-02-M1
+   and no files are created in user repositories; implementation belongs to CM-02-M2
+   Step 4, pending owner approval of the scheme (OQ-9).
+
 ## 3. `repository_branches`
 
 Tracks which branch heads of a repository are known/indexed.
@@ -82,7 +131,7 @@ Tracks which branch heads of a repository are known/indexed.
 | `id` | `UUID` | NO | PK |
 | `repository_id` | `UUID` | NO | FK → `repositories(id)` ON DELETE RESTRICT |
 | `branch_name` | `VARCHAR(255)` | NO | Git branch name (no `refs/heads/` prefix) |
-| `head_commit_sha` | `VARCHAR(40)` | NO | Last observed head SHA (CHECK: 40 hex chars) |
+| `head_commit_sha` | `VARCHAR(40)` | NO | Last observed head SHA (CHECK `ck_repository_branches_head_commit_sha`: exactly 40 hex chars) |
 | `is_default` | `BOOLEAN` | NO | DEFAULT FALSE; at most one per repository |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NO | |
 
@@ -112,7 +161,7 @@ One row per indexing attempt (branch scan + chunk emission + embedding + Qdrant 
 | `id` | `UUID` | NO | PK |
 | `repository_id` | `UUID` | NO | FK → `repositories(id)` ON DELETE RESTRICT |
 | `branch_id` | `UUID` | NO | Composite FK → `repository_branches (repository_id, id)` ON DELETE RESTRICT — the run's branch must belong to the run's repository (no standalone `branch_id` FK) |
-| `commit_sha` | `VARCHAR(40)` | NO | Exact commit indexed |
+| `commit_sha` | `VARCHAR(40)` | NO | Exact commit indexed (CHECK `ck_indexing_runs_commit_sha`: exactly 40 hex chars) |
 | `status` | `VARCHAR(16)` | NO | `pending` / `running` / `succeeded` / `failed` / `cancelled`; CHECK |
 | `files_total` / `files_indexed` | `INTEGER` | YES | NULL until known |
 | `chunks_total` | `INTEGER` | YES | |
@@ -127,6 +176,10 @@ Constraints / indexes:
   reference a run while the database enforces that the run exists, belongs to the
   chunk's repository, belongs to the chunk's branch, **and** indexed the chunk's exact
   commit (see §5). Column order matches the referencing FK.
+- `CHECK (commit_sha ~ '^[0-9a-fA-F]{40}$')` — `ck_indexing_runs_commit_sha`. Exactly
+  40 hexadecimal characters, case-insensitive (both `a-f` and `A-F` accepted). Rejects
+  wrong lengths (e.g. 39/41 chars, short SHAs) and any non-hex character at the
+  database level, independent of application validation.
 - `INDEX (repository_id, branch_id, created_at DESC)` — `ix_indexing_runs_repo_branch_time`.
 - Partial unique index `uq_indexing_runs_active ON (repository_id, branch_id)
   WHERE status IN ('pending','running')` — at most one active run per branch.
@@ -145,7 +198,7 @@ Indexed code units. **Metadata and content live in PostgreSQL; vectors live in Q
 | `branch_id` | `UUID` | NO | Composite FK → `repository_branches (repository_id, id)` — the branch must belong to this repository |
 | `run_id` | `UUID` | NO | Referenced via composite FK (below); ON DELETE RESTRICT. No standalone `run_id` FK: the composite FK subsumes existence and enforces repository/branch/commit agreement with the producing run |
 | `ordinal` | `INTEGER` | NO | Position of the chunk within its run, 0-based; CHECK ≥ 0 |
-| `commit_sha` | `VARCHAR(40)` | NO | Denormalized from the run for join-free provenance filtering; **equality with the run's `commit_sha` is enforced by the composite FK below** |
+| `commit_sha` | `VARCHAR(40)` | NO | Denormalized from the run for join-free provenance filtering; **equality with the run's `commit_sha` is enforced by the composite FK below**; format CHECK `ck_code_chunks_commit_sha` (exactly 40 hex chars) |
 | `file_path` | `VARCHAR(4096)` | NO | Path relative to repository root |
 | `language` | `VARCHAR(64)` | YES | Tree-sitter language id when known |
 | `symbol` | `VARCHAR(512)` | YES | Qualified symbol name when the chunk is symbol-scoped |
@@ -166,6 +219,15 @@ Constraints / indexes:
   cross-commit mismatches are rejected by PostgreSQL. Commit provenance is therefore a
   **database-enforced** invariant, not an application-only one.
 - `UNIQUE (run_id, ordinal)` — makes reindex diffs deterministic.
+- `CHECK (commit_sha ~ '^[0-9a-fA-F]{40}$')` — `ck_code_chunks_commit_sha`. Same
+  case-insensitive 40-hex-char rule as `ck_indexing_runs_commit_sha`. The composite FK
+  above guarantees the value **equals** the producing run's `commit_sha`; this CHECK
+  guarantees the value is a well-formed full SHA. Together they make malformed or
+  mismatched provenance unrepresentable.
+- **Commit SHA ≠ content hash.** `commit_sha` (40 hex, git object id) is validated by
+  the CHECKs above; `content_hash` (64 hex, SHA-256 of `content`) is a separate column
+  with its own format contract and is **not** covered by these CHECKs. The two must not
+  be conflated in validation, tests, or migrations.
 - `INDEX (repository_id, branch_id, commit_sha)` — `ix_code_chunks_repo_branch_commit`
   (serves "current head of branch X" retrieval).
 - No FK to `agent_memories` or Qdrant; Qdrant linkage is by UUID only (contract below).
@@ -245,9 +307,34 @@ Constraints / indexes:
   ON DELETE RESTRICT — a repository-scoped source can never declare a repository from
   another project. Individual FKs to `projects(id)` and `repositories(id)` are retained
   alongside it.
-- `UNIQUE (project_id, content_hash)` partial `WHERE scope = 'project'` and the
-  repository/global equivalents, so identical content is not ingested twice into the
-  same scope (application may relax to a warning; open question OQ-5).
+- **Duplicate-content rejection: three explicit partial unique indexes**, one per scope
+  (policy unchanged: identical content is rejected within the same scope; OQ-5 still
+  tracks whether the application may later relax this to a warning):
+
+  ```sql
+  CREATE UNIQUE INDEX uq_documentation_sources_global_hash
+      ON documentation_sources (content_hash)
+      WHERE scope = 'global';
+
+  CREATE UNIQUE INDEX uq_documentation_sources_project_hash
+      ON documentation_sources (project_id, content_hash)
+      WHERE scope = 'project';
+
+  CREATE UNIQUE INDEX uq_documentation_sources_repo_hash
+      ON documentation_sources (repository_id, content_hash)
+      WHERE scope = 'repository';
+  ```
+
+- **Why three partial indexes instead of one unique index on `(project_id,
+  content_hash)`.** PostgreSQL unique indexes use `NULLS DISTINCT` semantics by default:
+  rows whose indexed columns are NULL are never considered equal, so duplicates are
+  silently allowed. Global-scope rows always have `project_id IS NULL` (enforced by the
+  scope CHECK), so a single `(project_id, content_hash)` unique index would **not**
+  reject two global sources with the same `content_hash` — every global row would be
+  treated as distinct. The same applies to a single `(repository_id, content_hash)`
+  index for global rows. Per-scope partial indexes avoid this entirely: within each
+  partial index's predicate, the scoping columns are `NOT NULL` (guaranteed by the scope
+  CHECK), so uniqueness behaves exactly as intended for every scope.
 
 ## 8. `documentation_chunks`
 

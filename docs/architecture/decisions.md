@@ -100,9 +100,16 @@ scheme, no credentials, no `.git` suffix). Filesystem location is the mutable
   secret-free-URL validation keeps credentials out of the registry.
 
 **Consequences.** Registering a repository requires knowing its canonical remote
-identity (local-only repos get a synthesized canonical key — owner decision needed,
-OQ-9); relocation is an UPDATE of one column; no unique constraint can ever be placed
-on `local_path`.
+identity (local-only repos get a synthesized canonical key — scheme proposed in
+data-model.md §2, owner approval pending, OQ-9); relocation is an UPDATE of one column;
+no unique constraint can ever be placed on `local_path`.
+
+**Local-only identity is path-independent.** The proposed scheme for remote-less
+repositories is `local:<random-uuid7-token>` generated once at registration and stored
+in `canonical_key` — never derived from the path, so relocating a local-only checkout
+cannot change its identity (a path-hash scheme was explicitly rejected for exactly that
+reason). Duplicate-registration prevention and marker-file semantics are specified in
+data-model.md §2; implementation is M2 Step 4, pending OQ-9 approval.
 
 **Global-uniqueness invariant.** `canonical_key` is unique instance-wide, not per
 project: one remote repository is registered under exactly one project. This is
@@ -160,8 +167,17 @@ service performs, and only as idempotent create-if-missing of derived state.
   (`/health/ready`) rather than fixing infrastructure.
 
 **Consequences.** Deploy runbooks must include a migrate step; operators can drift from
-the image's expected revision — the service should verify `alembic_version` at startup
-and fail readiness (not crash) on mismatch (M2 implementation detail).
+the image's expected revision. To keep drift from producing arbitrary SQL failures, M2
+implements an explicit **schema compatibility gate** (cm-02-m2-plan.md Step 8): the
+service verifies the applied `alembic_version` against the image's pinned expected
+revision at startup, exposes the result through `/health/ready` (liveness stays
+independent of migration state), and **fail-closed rejects every database-dependent
+MCP operation** with a structured `schema_incompatible` error while the gate is failed —
+operations never execute against an incompatible schema and surface raw SQL errors. The
+gate observes only: it never applies migrations, and clearing it requires an operator
+migration plus service restart, preserving CM-01's bounded startup and shutdown
+guarantees (the check is a single indexed row read inside the existing dependency
+window).
 
 ---
 

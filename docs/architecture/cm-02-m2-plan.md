@@ -17,11 +17,16 @@ approval.** Ordered so each step is independently reviewable and testable.
 
 - Hand-written revision creating all eight tables, constraints, indexes exactly per
   [data-model.md](data-model.md): CHECK constraints (scope↔ownership, slug pattern,
-  sha40, line ordering, importance range), unique keys including the composite uniques
-  (`uk_repositories_project_id`, `uk_repository_branches_repo_id`,
-  `uk_indexing_runs_repo_branch_id_commit`, `uq_repository_branches_repo_branch`,
-  `uq_indexing_runs_active`, `uq_repository_branches_default`), composite FKs
-  (runs→branch, chunks→branch, chunks→run incl. `commit_sha`,
+  line ordering, importance range, and the commit-SHA format CHECKs
+  `ck_repository_branches_head_commit_sha`, `ck_indexing_runs_commit_sha`,
+  `ck_code_chunks_commit_sha` — exactly 40 case-insensitive hex chars), unique keys
+  including the composite uniques (`uk_repositories_project_id`,
+  `uk_repository_branches_repo_id`, `uk_indexing_runs_repo_branch_id_commit`,
+  `uq_repository_branches_repo_branch`, `uq_indexing_runs_active`,
+  `uq_repository_branches_default`) and the three `documentation_sources` partial
+  unique indexes (`uq_documentation_sources_global_hash`,
+  `uq_documentation_sources_project_hash`, `uq_documentation_sources_repo_hash`),
+  composite FKs (runs→branch, chunks→branch, chunks→run incl. `commit_sha`,
   memories/doc-sources→repository-within-project), the universal
   `repository_id IS NULL OR project_id IS NOT NULL` CHECK on `agent_memories` and
   `documentation_sources`, ON DELETE policies (RESTRICT everywhere except
@@ -35,6 +40,12 @@ approval.** Ordered so each step is independently reviewable and testable.
   - cross-branch run reference and cross-commit run reference (chunk→run composite);
   - cross-project repository reference (memories and doc sources composites);
   - duplicate `canonical_key`/`slug`/`(repository_id, branch_name)`;
+  - commit-SHA CHECKs (`ck_indexing_runs_commit_sha`, `ck_code_chunks_commit_sha`,
+    `ck_repository_branches_head_commit_sha`): reject 39-char and 41-char values and
+    any non-hex character (`g`–`z`, space, empty); accept mixed-case 40-hex values;
+  - `documentation_sources` duplicate-content rejection in **each** scope via the three
+    partial unique indexes, incl. two global rows with identical `content_hash`
+    (the NULL-semantics case a single composite unique index would miss);
   - deletion lifecycle: branch delete rejected with runs/chunks present; run delete
     rejected with chunks present; repository/project delete rejected with children;
     `documentation_chunks` cascade on source delete works.
@@ -54,12 +65,15 @@ approval.** Ordered so each step is independently reviewable and testable.
 
 - Create/list/get/update services for the three registry entities; `canonical_key`
   normalization + secret-free URL validation (ADR-004); `local_path` validated against
-  `WORKSPACE_ROOT`.
+  `WORKSPACE_ROOT`. Local-only repository identity per data-model.md §2
+  (`local:<random-uuid7-token>` + optional `.code-memory` marker; pending OQ-9
+  approval — implement behind the approved scheme only).
 - Isolation helpers: resolve `(project, repository)` from explicit identity; error on
   unknown/ambiguous identity. No filesystem auto-discovery.
 - Tests: unit + integration (testcontainers or compose-backed) covering relocation
-  (local_path update keeps identity), duplicate registration, cross-project access
-  rejection.
+  (local_path update keeps identity), duplicate registration (incl. marker-present and
+  marker-missing local-only cases, fail-closed on unknown marker key), cross-project
+  access rejection.
 
 ## Step 5 — Indexing-run and chunk persistence
 
@@ -87,10 +101,37 @@ approval.** Ordered so each step is independently reviewable and testable.
 - `documentation_sources` / `documentation_chunks` ingestion with `content_hash`
   idempotence (OQ-5 default: unique-index rejection).
 
-## Step 8 — Startup revision check + docs
+## Step 8 — Schema compatibility gate + docs
 
-- Startup verifies `alembic_version` matches the image's expected baseline; on mismatch,
-  `/health/ready` reports degraded with a clear message (no crash, no auto-migrate).
+The service must never execute database-dependent MCP operations against an
+incompatible or unmigrated schema, and must never apply migrations itself (ADR-006).
+
+- **Gate definition.** The image pins its expected Alembic revision
+  (`EXPECTED_SCHEMA_REVISION`, e.g. `0001_baseline`). At startup the service reads
+  `alembic_version` (single-row SELECT) and compares it against the expected revision;
+  the result (compatible / missing table / mismatch, with expected and actual values)
+  is cached in-process.
+- **Readiness exposure.** `/health/ready` reports degraded with a structured reason
+  (`expected`, `actual`, `missing_table`) when the gate fails. Liveness (`/health/live`)
+  is **independent** of migration state: it stays healthy whenever the process is up.
+- **Operation gating (fail-closed).** Every database-dependent MCP operation checks the
+  cached gate before executing any SQL. If the gate failed, the operation returns a
+  structured `schema_incompatible` error carrying the same expected/actual details —
+  it does **not** execute and surface arbitrary SQL errors later.
+- **Lifecycle behavior.** The service starts normally within CM-01's bounded startup
+  deadline (the check is one indexed single-row query inside the existing
+  dependency-verification window). On gate failure it does not crash-loop, block, or
+  retry indefinitely; it serves liveness, reports degraded readiness, and rejects
+  database-dependent operations until the operator runs `alembic upgrade head` and
+  restarts the service (gate state is re-evaluated at startup; a restart is required to
+  clear it, consistent with the deploy order "migrate first, then roll the image").
+- **Never auto-apply.** The gate only observes and reports; it never migrates, creates
+  tables, or repairs schema.
+- Tests: unmigrated scratch database → readiness degraded with structured reason,
+  liveness healthy, every database-dependent operation rejected with
+  `schema_incompatible` (no raw SQL error leaks); migrated database → gate passes and
+  operations execute normally; mismatched (non-expected but present) revision → treated
+  as incompatible.
 - Update `docs/architecture/` status lines from "Design only" to implemented once
   merged; record any deviations from this plan as new ADRs or open-question updates.
 

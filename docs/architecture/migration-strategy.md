@@ -29,6 +29,25 @@ PostgreSQL schema evolution for Code Memory. Applies from CM-02-M2 onward.
   deadline design (a slow or locked migration would block the dependency-verification
   window).
 
+## Schema compatibility gate (M2)
+
+Because migrations are operator-run, the running service can face an unmigrated or
+out-of-date schema. M2 therefore implements an explicit compatibility gate
+(cm-02-m2-plan.md Step 8, ADR-006):
+
+- The image pins its expected Alembic revision (`EXPECTED_SCHEMA_REVISION`); at startup
+  the service reads `alembic_version` and caches the comparison result.
+- `/health/ready` reports degraded with a structured reason on mismatch or a missing
+  `alembic_version`; `/health/live` never depends on migration state.
+- While the gate is failed, every database-dependent MCP operation is rejected with a
+  structured `schema_incompatible` error before any SQL executes — no arbitrary SQL
+  errors leak to callers. The gate is fail-closed and never repairs or migrates.
+- Clearing the gate requires `alembic upgrade head` plus a service restart (gate state
+  is re-evaluated at startup), matching the deploy order above.
+- The startup check is a single indexed row read inside CM-01's existing bounded
+  dependency-verification window; the service does not crash-loop or block on schema
+  state, so bounded startup and shutdown guarantees are preserved.
+
 ## Versioning rules
 
 1. `alembic_version` table tracks the applied revision; it is the only schema-state

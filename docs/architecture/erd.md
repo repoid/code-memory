@@ -43,7 +43,7 @@ erDiagram
         uuid id PK
         uuid repository_id FK "-> repositories.id RESTRICT"
         string branch_name "UNIQUE with repository_id"
-        string head_commit_sha "40 hex"
+        string head_commit_sha "40 hex CHECK"
         bool is_default "at most one per repo"
         timestamptz created_at
         timestamptz updated_at
@@ -53,7 +53,7 @@ erDiagram
         uuid id PK
         uuid repository_id FK "-> repositories.id RESTRICT"
         uuid branch_id FK "composite -> repository_branches(repository_id,id) RESTRICT"
-        string commit_sha
+        string commit_sha "40 hex CHECK ck_indexing_runs_commit_sha"
         string status "pending|running|succeeded|failed|cancelled"
         int files_total
         int files_indexed
@@ -71,7 +71,7 @@ erDiagram
         uuid branch_id FK "composite -> repository_branches(repository_id,id)"
         uuid run_id FK "composite -> indexing_runs(repository_id,branch_id,id,commit_sha)"
         int ordinal "UNIQUE with run_id"
-        string commit_sha "provenance; equality with run enforced by composite FK"
+        string commit_sha "40 hex CHECK; equality with run via composite FK"
         string file_path "repo-relative"
         string language
         string symbol
@@ -132,6 +132,14 @@ Notes:
   (`uk_repositories_project_id`, `uk_repository_branches_repo_id`,
   `uk_indexing_runs_repo_branch_id_commit`, partial unique indexes for active runs and
   default branch) to keep it readable; [data-model.md](data-model.md) is authoritative.
+- `documentation_sources` duplicate-content rejection uses three per-scope partial
+  unique indexes (`uq_documentation_sources_global_hash`,
+  `uq_documentation_sources_project_hash`, `uq_documentation_sources_repo_hash`) —
+  omitted from the diagram; rationale (PostgreSQL NULL semantics) in data-model.md §7.
+- Commit SHAs are format-checked (exactly 40 case-insensitive hex chars) on
+  `repository_branches.head_commit_sha`, `indexing_runs.commit_sha`, and
+  `code_chunks.commit_sha`; this is distinct from 64-hex SHA-256 `content_hash`
+  validation (data-model.md §3–5).
 - `code_chunks.run_id` uses a 4-column composite FK into `indexing_runs` that also
   enforces commit provenance; there is no standalone run FK.
 - `agent_memories` and `documentation_sources` carry nullable ownership columns whose

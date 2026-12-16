@@ -100,6 +100,10 @@ repository with children) is rejected until explicit cleanup.
   metadata update, not a data migration. Because `canonical_key` is globally unique, one
   remote repository is registered under exactly one project (intentional invariant; see
   data-model.md §2 and OQ-11).
+- **Local-only identity is path-independent too.** Remote-less repositories get a
+  `local:<random-token>` key generated once at registration — never derived from the
+  path — so relocation cannot fragment identity (proposed scheme and marker-file
+  duplicate-prevention in data-model.md §2; owner approval pending, OQ-9).
 - **Branch identity is `(repository_id, branch_name)`.** The same branch name in two
   repositories never merges; `commit_sha` pins provenance per indexing run.
 - **Session ids are opaque caller strings**, namespaced within the instance. They are
