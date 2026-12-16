@@ -52,7 +52,7 @@ erDiagram
     INDEXING_RUNS {
         uuid id PK
         uuid repository_id FK "-> repositories.id RESTRICT"
-        uuid branch_id FK "-> repository_branches.id CASCADE"
+        uuid branch_id FK "composite -> repository_branches(repository_id,id) RESTRICT"
         string commit_sha
         string status "pending|running|succeeded|failed|cancelled"
         int files_total
@@ -69,9 +69,9 @@ erDiagram
         uuid id PK "= Qdrant point UUID (code_chunks)"
         uuid repository_id FK "-> repositories.id RESTRICT"
         uuid branch_id FK "composite -> repository_branches(repository_id,id)"
-        uuid run_id FK "-> indexing_runs.id RESTRICT"
+        uuid run_id FK "composite -> indexing_runs(repository_id,branch_id,id,commit_sha)"
         int ordinal "UNIQUE with run_id"
-        string commit_sha "denormalized provenance"
+        string commit_sha "provenance; equality with run enforced by composite FK"
         string file_path "repo-relative"
         string language
         string symbol
@@ -87,8 +87,8 @@ erDiagram
     AGENT_MEMORIES {
         uuid id PK "= Qdrant point UUID (agent_memories)"
         string scope "global|project|repository|session"
-        uuid project_id FK "nullable, CHECK-per-scope"
-        uuid repository_id FK "nullable, CHECK-per-scope"
+        uuid project_id FK "nullable; repo-implies-project CHECK"
+        uuid repository_id FK "nullable; composite -> repositories(project_id,id)"
         string session_id "opaque caller string"
         string memory_type
         string title
@@ -103,8 +103,8 @@ erDiagram
     DOCUMENTATION_SOURCES {
         uuid id PK
         string scope "global|project|repository"
-        uuid project_id FK "nullable, CHECK-per-scope"
-        uuid repository_id FK "nullable, CHECK-per-scope"
+        uuid project_id FK "nullable; repo-implies-project CHECK"
+        uuid repository_id FK "nullable; composite -> repositories(project_id,id)"
         string source_type "file|url|text"
         string uri "secret-free locator"
         string title
@@ -129,11 +129,19 @@ erDiagram
 Notes:
 
 - The diagram omits composite-unique keys shown as annotations
-  (`uk_repositories_project_id`, `uk_repository_branches_repo_id`, partial unique
-  indexes for active runs and default branch) to keep it readable;
-  [data-model.md](data-model.md) is authoritative.
+  (`uk_repositories_project_id`, `uk_repository_branches_repo_id`,
+  `uk_indexing_runs_repo_branch_id_commit`, partial unique indexes for active runs and
+  default branch) to keep it readable; [data-model.md](data-model.md) is authoritative.
+- `code_chunks.run_id` uses a 4-column composite FK into `indexing_runs` that also
+  enforces commit provenance; there is no standalone run FK.
 - `agent_memories` and `documentation_sources` carry nullable ownership columns whose
-  validity depends on `scope`; the CHECK constraints encode this (not representable in
-  Mermaid). See [ownership-and-isolation.md](ownership-and-isolation.md).
+  validity depends on `scope`; per-scope CHECK constraints plus the universal
+  `repository_id IS NULL OR project_id IS NOT NULL` invariant encode this (not
+  representable in Mermaid). See [ownership-and-isolation.md](ownership-and-isolation.md).
+- **Deletion lifecycle** (not representable in Mermaid): every ownership/provenance FK
+  is ON DELETE RESTRICT; the only CASCADE is `documentation_chunks.source_id`. Branch
+  deletion is rejected while runs or chunks exist — history is preserved, and cleanup
+  or archival is an explicit prerequisite. See data-model.md
+  "Referential integrity and deletion lifecycle".
 - Qdrant columns are intentionally absent: vectors are not stored in PostgreSQL, and the
   point-id linkage is a runtime contract, not a database relationship.

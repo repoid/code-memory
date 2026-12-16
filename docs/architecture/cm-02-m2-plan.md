@@ -19,11 +19,25 @@ approval.** Ordered so each step is independently reviewable and testable.
   [data-model.md](data-model.md): CHECK constraints (scope↔ownership, slug pattern,
   sha40, line ordering, importance range), unique keys including the composite uniques
   (`uk_repositories_project_id`, `uk_repository_branches_repo_id`,
-  `uq_repository_branches_repo_branch`, `uq_indexing_runs_active`,
-  `uq_repository_branches_default`), composite FKs, and all `ix_*` indexes.
+  `uk_indexing_runs_repo_branch_id_commit`, `uq_repository_branches_repo_branch`,
+  `uq_indexing_runs_active`, `uq_repository_branches_default`), composite FKs
+  (runs→branch, chunks→branch, chunks→run incl. `commit_sha`,
+  memories/doc-sources→repository-within-project), the universal
+  `repository_id IS NULL OR project_id IS NOT NULL` CHECK on `agent_memories` and
+  `documentation_sources`, ON DELETE policies (RESTRICT everywhere except
+  `documentation_chunks.source_id` CASCADE), and all `ix_*` indexes.
 - Downgrade drops tables in reverse dependency order.
-- Tests: apply to a scratch database; assert constraint rejections (scope violations,
-  cross-project composite-FK mismatch, duplicate canonical_key/slug/branch).
+- Tests: apply to a scratch database; assert constraint rejections for **every**
+  composite relationship and deletion policy:
+  - scope↔ownership CHECK violations (all scopes, incl. session with
+    repository-but-no-project);
+  - cross-repository branch reference (run and chunk composites);
+  - cross-branch run reference and cross-commit run reference (chunk→run composite);
+  - cross-project repository reference (memories and doc sources composites);
+  - duplicate `canonical_key`/`slug`/`(repository_id, branch_name)`;
+  - deletion lifecycle: branch delete rejected with runs/chunks present; run delete
+    rejected with chunks present; repository/project delete rejected with children;
+    `documentation_chunks` cascade on source delete works.
 
 ## Step 3 — SQLAlchemy 2.x models
 
@@ -50,8 +64,11 @@ approval.** Ordered so each step is independently reviewable and testable.
 ## Step 5 — Indexing-run and chunk persistence
 
 - `indexing_runs` lifecycle transitions with the partial-unique active-run guard;
-  `code_chunks` batch insert with `ordinal`, `content_hash`, provenance columns.
-- Repository-scope isolation tests: chunks of repo A never returned for repo B queries.
+  `code_chunks` batch insert with `ordinal`, `content_hash`, and provenance columns that
+  satisfy the 4-column composite FK to `indexing_runs` (repository, branch, run, commit
+  must all agree).
+- Repository-scope isolation tests: chunks of repo A never returned for repo B queries;
+  inserts violating any leg of the run composite FK are rejected.
 
 ## Step 6 — Qdrant collection bootstrap + sync primitives
 

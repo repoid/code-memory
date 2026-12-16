@@ -64,6 +64,15 @@ Constraints / indexes:
 `id` and `canonical_key` never change, so branches, indexing runs, chunks, memories and
 Qdrant points remain valid across relocations.
 
+**Global-uniqueness invariant (intentional)**: `canonical_key` is unique **globally,
+not per project**. A given remote repository can therefore be registered under exactly
+one project. This is a deliberate architectural invariant, not an oversight: all
+repository-owned data (branches, runs, chunks, memories, doc sources) hangs off a
+single `repository_id`, and registering the same remote under two projects would create
+scope ambiguity for retrieval, isolation, and Qdrant reconciliation. If the owner ever
+requires one remote repository shared across projects, that is a redesign (tracked as
+OQ-11), **not** a relaxation of this uniqueness constraint.
+
 ## 3. `repository_branches`
 
 Tracks which branch heads of a repository are known/indexed.
@@ -89,7 +98,10 @@ Constraints / indexes:
 **Composite-FK pattern**: children that reference both a repository and one of its
 branches declare `FOREIGN KEY (repository_id, branch_id) REFERENCES
 repository_branches (repository_id, id)`. This makes cross-repository mismatches
-impossible at the database level.
+impossible at the database level. Consumers of this pattern: `indexing_runs` (§4) and
+`code_chunks` (§5). Children that reference a project and one of its repositories
+declare `FOREIGN KEY (project_id, repository_id) REFERENCES repositories (project_id,
+id)`; consumers: `agent_memories` (§6) and `documentation_sources` (§7).
 
 ## 4. `indexing_runs`
 
@@ -99,7 +111,7 @@ One row per indexing attempt (branch scan + chunk emission + embedding + Qdrant 
 | --- | --- | --- | --- |
 | `id` | `UUID` | NO | PK |
 | `repository_id` | `UUID` | NO | FK → `repositories(id)` ON DELETE RESTRICT |
-| `branch_id` | `UUID` | NO | FK → `repository_branches(id)` ON DELETE CASCADE (branch removal drops its run history) |
+| `branch_id` | `UUID` | NO | Composite FK → `repository_branches (repository_id, id)` ON DELETE RESTRICT — the run's branch must belong to the run's repository (no standalone `branch_id` FK) |
 | `commit_sha` | `VARCHAR(40)` | NO | Exact commit indexed |
 | `status` | `VARCHAR(16)` | NO | `pending` / `running` / `succeeded` / `failed` / `cancelled`; CHECK |
 | `files_total` / `files_indexed` | `INTEGER` | YES | NULL until known |
@@ -110,9 +122,16 @@ One row per indexing attempt (branch scan + chunk emission + embedding + Qdrant 
 
 Constraints / indexes:
 
+- `UNIQUE (repository_id, branch_id, id, commit_sha)` —
+  `uk_indexing_runs_repo_branch_id_commit`. Composite key that lets `code_chunks`
+  reference a run while the database enforces that the run exists, belongs to the
+  chunk's repository, belongs to the chunk's branch, **and** indexed the chunk's exact
+  commit (see §5). Column order matches the referencing FK.
 - `INDEX (repository_id, branch_id, created_at DESC)` — `ix_indexing_runs_repo_branch_time`.
 - Partial unique index `uq_indexing_runs_active ON (repository_id, branch_id)
   WHERE status IN ('pending','running')` — at most one active run per branch.
+- Branch ownership is enforced solely by the composite FK above; a run can never point
+  at a branch of another repository.
 
 ## 5. `code_chunks`
 
@@ -123,10 +142,10 @@ Indexed code units. **Metadata and content live in PostgreSQL; vectors live in Q
 | --- | --- | --- | --- |
 | `id` | `UUID` | NO | PK; **= Qdrant point UUID** in collection `code_chunks` |
 | `repository_id` | `UUID` | NO | FK → `repositories(id)` ON DELETE RESTRICT |
-| `branch_id` | `UUID` | NO | Composite FK → `repository_branches (repository_id, id)` |
-| `run_id` | `UUID` | NO | FK → `indexing_runs(id)` ON DELETE RESTRICT (audit: which run produced this chunk) |
+| `branch_id` | `UUID` | NO | Composite FK → `repository_branches (repository_id, id)` — the branch must belong to this repository |
+| `run_id` | `UUID` | NO | Referenced via composite FK (below); ON DELETE RESTRICT. No standalone `run_id` FK: the composite FK subsumes existence and enforces repository/branch/commit agreement with the producing run |
 | `ordinal` | `INTEGER` | NO | Position of the chunk within its run, 0-based; CHECK ≥ 0 |
-| `commit_sha` | `VARCHAR(40)` | NO | Denormalized from the run; provenance filter without a join |
+| `commit_sha` | `VARCHAR(40)` | NO | Denormalized from the run for join-free provenance filtering; **equality with the run's `commit_sha` is enforced by the composite FK below** |
 | `file_path` | `VARCHAR(4096)` | NO | Path relative to repository root |
 | `language` | `VARCHAR(64)` | YES | Tree-sitter language id when known |
 | `symbol` | `VARCHAR(512)` | YES | Qualified symbol name when the chunk is symbol-scoped |
@@ -139,11 +158,16 @@ Indexed code units. **Metadata and content live in PostgreSQL; vectors live in Q
 
 Constraints / indexes:
 
+- Composite FK `FOREIGN KEY (repository_id, branch_id, run_id, commit_sha) REFERENCES
+  indexing_runs (repository_id, branch_id, id, commit_sha)` ON DELETE RESTRICT. This
+  single constraint guarantees all four invariants at the database level: the run
+  exists; the run belongs to the chunk's repository; the run belongs to the chunk's
+  branch; the run indexed the chunk's exact commit. Cross-repository, cross-branch, and
+  cross-commit mismatches are rejected by PostgreSQL. Commit provenance is therefore a
+  **database-enforced** invariant, not an application-only one.
 - `UNIQUE (run_id, ordinal)` — makes reindex diffs deterministic.
 - `INDEX (repository_id, branch_id, commit_sha)` — `ix_code_chunks_repo_branch_commit`
   (serves "current head of branch X" retrieval).
-- `INDEX (repository_id, branch_id)` partial `WHERE ...` not needed in M2; revisit if
-  retention jobs are added (open question OQ-2).
 - No FK to `agent_memories` or Qdrant; Qdrant linkage is by UUID only (contract below).
 
 ## 6. `agent_memories`
@@ -167,22 +191,32 @@ and no project is implied.
 | `last_accessed_at` | `TIMESTAMPTZ` | YES | Updated by retrieval (cache-friendly, non-critical) |
 | `expires_at` | `TIMESTAMPTZ` | YES | Optional TTL; NULL = never |
 
-Constraints / indexes (ownership CHECK is the core isolation rule):
+Constraints / indexes (ownership CHECKs are the core isolation rule):
 
 ```sql
+-- Per-scope ownership: exactly one disjunct may hold.
 CHECK (
   (scope = 'global'     AND project_id IS NULL AND repository_id IS NULL AND session_id IS NULL) OR
   (scope = 'project'    AND project_id IS NOT NULL AND repository_id IS NULL AND session_id IS NULL) OR
   (scope = 'repository' AND project_id IS NOT NULL AND repository_id IS NOT NULL AND session_id IS NULL) OR
   (scope = 'session'    AND session_id IS NOT NULL)
 )
+-- Universal ownership invariant, applies to ALL scopes including session:
+-- a repository reference never exists without its project.
+CHECK (repository_id IS NULL OR project_id IS NOT NULL)
 ```
 
-- `repository` scope additionally requires that `repository_id` belongs to `project_id`;
-  enforced with a composite FK `(project_id, repository_id) REFERENCES
-  repositories (project_id, id)` plus `UNIQUE (project_id, id)` on `repositories`.
-- `session` scope rows may carry `project_id`/`repository_id` when the caller associates
-  the session with a scope (narrowing), and those columns obey the same FKs when present.
+- **Repository-belongs-to-project** is enforced by a composite FK
+  `(project_id, repository_id) REFERENCES repositories (project_id, id)` plus
+  `UNIQUE (project_id, id)` on `repositories`. This applies to `repository` scope and,
+  when both columns are set, to `session` scope.
+- Note on `MATCH SIMPLE` (PostgreSQL default): a composite FK is skipped when *any* of
+  its columns is NULL. The universal CHECK above closes that gap — a session row can
+  never carry `repository_id` without `project_id`, so the FK is either fully
+  enforced (both set) or trivially satisfied (repository NULL).
+- `session` scope rows may carry `project_id` and/or `repository_id` when the caller
+  associates the session with a scope (narrowing only, never widening); the rules above
+  apply whenever those columns are present.
 - `INDEX (scope, project_id)` and `INDEX (scope, repository_id)` for scoped lookups.
 - Partial index for TTL sweep: `ON (expires_at) WHERE expires_at IS NOT NULL`.
 
@@ -205,7 +239,12 @@ ingestion time). Scoped like memories: `global`, `project`, or `repository`.
 
 Constraints / indexes:
 
-- Same scope↔ownership CHECK shape as `agent_memories` minus `session`.
+- Same per-scope CHECK shape as `agent_memories` minus the `session` disjunct, plus the
+  same universal invariant `CHECK (repository_id IS NULL OR project_id IS NOT NULL)`.
+- Composite FK `(project_id, repository_id) REFERENCES repositories (project_id, id)`
+  ON DELETE RESTRICT — a repository-scoped source can never declare a repository from
+  another project. Individual FKs to `projects(id)` and `repositories(id)` are retained
+  alongside it.
 - `UNIQUE (project_id, content_hash)` partial `WHERE scope = 'project'` and the
   repository/global equivalents, so identical content is not ingested twice into the
   same scope (application may relax to a warning; open question OQ-5).
@@ -236,10 +275,11 @@ See [erd.md](erd.md) for the full Mermaid diagram. Cardinalities:
 - `projects` 1—N `repositories`
 - `repositories` 1—N `repository_branches`, `indexing_runs`, `code_chunks`,
   `agent_memories` (repository scope), `documentation_sources` (repository scope)
-- `repository_branches` 1—N `indexing_runs`, `code_chunks`
-- `indexing_runs` 1—N `code_chunks`
-- `documentation_sources` 1—N `documentation_chunks`
-- `agent_memories`: polymorphic ownership via `scope` + nullable FKs (CHECK-enforced)
+- `repository_branches` 1—N `indexing_runs`, `code_chunks` (composite FKs)
+- `indexing_runs` 1—N `code_chunks` (4-column composite FK incl. `commit_sha`)
+- `documentation_sources` 1—N `documentation_chunks` (the only CASCADE)
+- `agent_memories` / `documentation_sources`: polymorphic ownership via `scope` +
+  nullable FKs (CHECK-enforced, repository-implies-project universal invariant)
 
 ## UUID ↔ Qdrant contract (summary)
 
@@ -256,12 +296,30 @@ Full contract in this file's companion sections and enforced in M2:
 4. Embedding model identity and 1024 dimensions are fixed by config; vectors are
    regenerated (not migrated) when the model changes.
 
-## Referential-integrity decisions worth reviewing
+## Referential integrity and deletion lifecycle
 
-- **ON DELETE RESTRICT** for `repositories`, `projects`, `indexing_runs` parents:
-  deletion of an ancestor with children is rejected; teardown is an explicit
-  multi-step operation (drain chunks/runs first). This protects provenance.
-- **ON DELETE CASCADE** only where the child is meaningless without the parent:
-  `indexing_runs.branch_id`, `documentation_chunks.source_id`.
-- No cascade from `projects` to anything: project deletion requires an explicit,
-  logged cleanup procedure (open question OQ-3).
+**Policy reviewed as a whole, not per-FK.** Indexing history is preserved by design
+(OQ-2): historical runs and their chunks outlive branch re-pointing, so no ownership or
+provenance FK cascades.
+
+- **ON DELETE RESTRICT everywhere except one place.** Every FK that carries ownership or
+  provenance — `repositories.project_id`, `repository_branches.repository_id`,
+  `indexing_runs.repository_id` and its composite branch FK, `code_chunks.repository_id`,
+  its composite branch FK and its composite run FK, `agent_memories` ownership FKs,
+  `documentation_sources` ownership FKs — is RESTRICT. Deleting an ancestor that still
+  has descendants is rejected by PostgreSQL.
+- **The single CASCADE**: `documentation_chunks.source_id`. Chunks are meaningless
+  without their source, and they carry no independent provenance.
+- **Branch deletion** is rejected while any `indexing_runs` or `code_chunks` reference
+  the branch. There is **no** automatic removal of run history on branch deletion;
+  cleanup or archival (delete/detach old runs and chunks explicitly, or archive) is a
+  required prerequisite. The earlier "branch removal drops its run history" CASCADE was
+  removed precisely because it conflicted with history retention and the RESTRICT on
+  `indexing_runs → code_chunks`.
+- **Run deletion** is rejected while chunks reference it; chunk cleanup must precede it.
+- **Repository and project deletion** require an explicit, logged drain procedure in
+  dependency order: chunks → runs → branches → memories/doc sources → repository →
+  project (open question OQ-3 owns the procedure design). No cascade exists from
+  `projects` to anything.
+- Deletion order is therefore the exact reverse of the insert dependency order, and
+  every step is an explicit operator/admin operation — never a side effect.

@@ -11,20 +11,24 @@ without implicit cross-project fallback.
 | `global` | Instance-wide data with no project association | all NULL | Operator or agent explicitly choosing global scope |
 | `project` | Belongs to exactly one project | `project_id` set | Any actor acting within that project |
 | `repository` | Belongs to one repository (and, necessarily, its parent project) | `project_id` + `repository_id` set | Any actor acting within that repository |
-| `session` | Ephemeral working memory of one agent session | `session_id` set; may optionally narrow with `project_id`/`repository_id` | The agent session itself |
+| `session` | Ephemeral working memory of one agent session | `session_id` set; may optionally narrow with `project_id`/`repository_id` (repository narrowing requires project) | The agent session itself |
 
 Rules that make this a lattice rather than a partition:
 
 1. **Global is not orphaned.** Global rows are not "owned by no one by accident"; they
    are explicitly global. No project, repository, or session column is populated for
    them, and no lookup treats them as belonging to a default project.
-2. **Repository scope implies project scope.** A repository-scoped memory or doc source
-   also carries `project_id`, enforced by the composite FK
-   `(project_id, repository_id) REFERENCES repositories (project_id, id)`. A memory can
-   never attach to a repository inside the wrong project.
+2. **A repository reference always implies its project — in every scope.** The universal
+   invariant `repository_id IS NOT NULL → project_id IS NOT NULL` holds for all scopes
+   including session. For `repository` scope and for session narrowing, the pairing is
+   additionally enforced by the composite FK
+   `(project_id, repository_id) REFERENCES repositories (project_id, id)`, so a memory
+   or doc source can never attach to a repository inside the wrong project.
 3. **Session scope may narrow but never widen.** A session memory may record the project
    and/or repository it concerns (helpful for retrieval ranking), but its visibility is
-   governed by `session_id`; the ownership FKs still apply when those columns are set.
+   governed by `session_id`. When narrowing, rule 2 applies: a `repository_id` without a
+   `project_id` is rejected by the CHECK constraint (the composite FK alone would not
+   catch it, because PostgreSQL skips composite FKs when any column is NULL).
 4. **Code artifacts are always repository-scoped.** `code_chunks`, `indexing_runs`, and
    `repository_branches` have no global or session form. Their isolation is structural:
    every row hangs off `repositories.project_id`.
@@ -60,28 +64,42 @@ Because collections are shared (ADR-002), isolation in the vector layer is paylo
 ### Layer 3 — Database constraints
 
 - `NOT NULL` + `CHECK` constraints bind scope values to ownership columns
-  (`agent_memories`, `documentation_sources` — full CHECK text in data-model.md).
+  (`agent_memories`, `documentation_sources` — full CHECK text in data-model.md), plus
+  the universal invariant `CHECK (repository_id IS NULL OR project_id IS NOT NULL)`
+  on both tables.
 - Foreign keys with `ON DELETE RESTRICT` prevent silent orphaning when a project or
-  repository is deleted; teardown requires explicit drain steps.
-- Composite FKs make cross-project mismatches impossible:
+  repository is deleted; teardown requires explicit drain steps. Branch deletion is
+  likewise rejected while runs or chunks exist (history preservation — see data-model.md
+  "Referential integrity and deletion lifecycle").
+- Composite FKs make cross-scope mismatches impossible:
+  - `indexing_runs (repository_id, branch_id) REFERENCES repository_branches (repository_id, id)`
   - `code_chunks (repository_id, branch_id) REFERENCES repository_branches (repository_id, id)`
+  - `code_chunks (repository_id, branch_id, run_id, commit_sha) REFERENCES indexing_runs
+    (repository_id, branch_id, id, commit_sha)` — run existence, repository, branch, and
+    commit provenance all enforced in one constraint
   - `agent_memories (project_id, repository_id) REFERENCES repositories (project_id, id)`
+    and the equivalent on `documentation_sources`
     (requires `UNIQUE (project_id, id)` on `repositories`)
-- Unique keys (`slug`, `canonical_key`, `(repository_id, branch_name)`) prevent
-  duplicate identities that could otherwise split or merge scopes.
+- Unique keys (`slug`, globally-unique `canonical_key`, `(repository_id, branch_name)`)
+  prevent duplicate identities that could otherwise split or merge scopes.
 
 ### Layer 4 — Tests (M2 requirement)
 
 CM-02-M2 must ship isolation tests proving: cross-project reads return empty, global
 rows are invisible to project-scoped queries unless explicitly requested, scope↔ownership
-CHECK violations are rejected by the database, and composite-FK mismatches are rejected.
+CHECK violations (including session scope with repository-but-no-project) are rejected
+by the database, every composite-FK mismatch (cross-repository branch, cross-branch or
+cross-commit run) is rejected, and the deletion lifecycle (branch with runs/chunks,
+repository with children) is rejected until explicit cleanup.
 
 ## Identity rules relevant to isolation
 
 - **Repositories are identified by `canonical_key`, not path.** Two checkouts of the
   same repository at different paths are the same entity; relocating a checkout updates
   `local_path` only. This prevents path-collision scope confusion and makes relocation a
-  metadata update, not a data migration.
+  metadata update, not a data migration. Because `canonical_key` is globally unique, one
+  remote repository is registered under exactly one project (intentional invariant; see
+  data-model.md §2 and OQ-11).
 - **Branch identity is `(repository_id, branch_name)`.** The same branch name in two
   repositories never merges; `commit_sha` pins provenance per indexing run.
 - **Session ids are opaque caller strings**, namespaced within the instance. They are

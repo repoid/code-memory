@@ -104,6 +104,14 @@ identity (local-only repos get a synthesized canonical key — owner decision ne
 OQ-9); relocation is an UPDATE of one column; no unique constraint can ever be placed
 on `local_path`.
 
+**Global-uniqueness invariant.** `canonical_key` is unique instance-wide, not per
+project: one remote repository is registered under exactly one project. This is
+intentional — every ownership chain (branches, runs, chunks, memories, doc sources) and
+every Qdrant payload resolves through a single `repository_id`, and duplicate
+registrations of one remote would split or duplicate scope. Owner confirmation is
+tracked as OQ-11; the constraint is **not** to be relaxed to project-scoped uniqueness
+without an approved redesign.
+
 ---
 
 ## ADR-005: Single-schema, data-driven multi-project registry with row-level scoping
