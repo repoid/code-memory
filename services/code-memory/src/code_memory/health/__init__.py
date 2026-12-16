@@ -1,3 +1,3 @@
-from code_memory.health.checks import DependencyStatus, HealthChecker
+from code_memory.health.checks import HealthChecker, sanitize_message
 
-__all__ = ["DependencyStatus", "HealthChecker"]
+__all__ = ["HealthChecker", "sanitize_message"]

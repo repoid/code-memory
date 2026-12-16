@@ -1,5 +1,6 @@
 import logging
 from types import TracebackType
+from typing import Self
 
 from redis.asyncio import Redis, from_url
 
@@ -24,7 +25,7 @@ class RedisDatabase:
         await self._client.aclose()
         logger.info("Redis connection closed")
 
-    async def __aenter__(self) -> "RedisDatabase":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(

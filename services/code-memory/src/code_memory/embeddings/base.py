@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import TracebackType
+from typing import Self
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class EmbeddingProvider(ABC):
     @abstractmethod
     async def close(self) -> None: ...
 
-    async def __aenter__(self) -> "EmbeddingProvider":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(

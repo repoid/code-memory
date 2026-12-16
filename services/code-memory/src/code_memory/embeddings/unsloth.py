@@ -53,23 +53,22 @@ class UnslothEmbeddingProvider(EmbeddingProvider):
         except openai.APIConnectionError:
             raise EmbeddingError("Embedding provider is unreachable") from None
         except openai.APIStatusError as exc:
-            raise EmbeddingError(
-                f"Embedding provider returned HTTP {exc.status_code}"
-            ) from None
+            raise EmbeddingError(f"Embedding provider returned HTTP {exc.status_code}") from None
         except openai.APIError:
             raise EmbeddingError("Embedding provider request failed") from None
 
         if len(response.data) != len(texts):
             raise EmbeddingError(
-                f"Embedding provider returned {len(response.data)} vectors "
-                f"for {len(texts)} inputs"
+                f"Embedding provider returned {len(response.data)} vectors for {len(texts)} inputs"
             )
 
         vectors: list[list[float]] = []
         for index, item in enumerate(response.data):
             vector = item.embedding
             if not vector:
-                raise EmbeddingError(f"Embedding provider returned an empty vector at index {index}")
+                raise EmbeddingError(
+                    f"Embedding provider returned an empty vector at index {index}"
+                )
             if len(vector) != self._dimensions:
                 raise EmbeddingError(
                     f"Embedding provider returned {len(vector)} dimensions at index "
@@ -97,9 +96,7 @@ class UnslothEmbeddingProvider(EmbeddingProvider):
         except openai.APIConnectionError:
             raise EmbeddingError("Embedding provider is unreachable") from None
         except openai.APIStatusError as exc:
-            raise EmbeddingError(
-                f"Embedding provider returned HTTP {exc.status_code}"
-            ) from None
+            raise EmbeddingError(f"Embedding provider returned HTTP {exc.status_code}") from None
         except openai.APIError:
             raise EmbeddingError("Embedding provider request failed") from None
 

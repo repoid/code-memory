@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -21,28 +22,20 @@ def _settings() -> Settings:
 
 
 class _FakeClient:
-    async def check(self):
+    async def check(self) -> dict[str, bool]:
         return {"ok": True}
 
-    async def close(self):
+    async def close(self) -> None:
         return None
 
 
-def _patched_dependencies(embeddings=None):
-    from contextlib import ExitStack
-
+def _patched_dependencies(embeddings: object = None) -> ExitStack:
     import code_memory.application as app_module
 
     stack = ExitStack()
-    stack.enter_context(
-        patch.object(app_module, "PostgresDatabase", return_value=_FakeClient())
-    )
-    stack.enter_context(
-        patch.object(app_module, "RedisDatabase", return_value=_FakeClient())
-    )
-    stack.enter_context(
-        patch.object(app_module, "QdrantDatabase", return_value=_FakeClient())
-    )
+    stack.enter_context(patch.object(app_module, "PostgresDatabase", return_value=_FakeClient()))
+    stack.enter_context(patch.object(app_module, "RedisDatabase", return_value=_FakeClient()))
+    stack.enter_context(patch.object(app_module, "QdrantDatabase", return_value=_FakeClient()))
     stack.enter_context(
         patch.object(
             app_module,
@@ -53,7 +46,7 @@ def _patched_dependencies(embeddings=None):
     return stack
 
 
-async def test_stack_info_tool():
+async def test_stack_info_tool() -> None:
     mcp = create_app(_settings())
     with _patched_dependencies():
         async with Client(mcp) as client:
@@ -69,7 +62,7 @@ async def test_stack_info_tool():
     assert set(data["qdrant_collections"]) == {"code", "memory", "docs"}
 
 
-async def test_embedding_diagnostic_tool():
+async def test_embedding_diagnostic_tool() -> None:
     provider = AsyncMock()
     provider.embed.return_value = SimpleNamespace(
         vectors=[[0.1] * 1024],
@@ -90,23 +83,22 @@ async def test_embedding_diagnostic_tool():
     assert "0.1" not in rendered  # no raw vectors
 
 
-async def test_health_routes():
+async def test_health_routes() -> None:
     from starlette.testclient import TestClient
 
     mcp = create_app(_settings())
-    with _patched_dependencies():
-        with TestClient(mcp.http_app()) as http:
-            live = http.get("/health/live")
-            assert live.status_code == 200
-            assert live.json()["status"] == "ok"
+    with _patched_dependencies(), TestClient(mcp.http_app()) as http:
+        live = http.get("/health/live")
+        assert live.status_code == 200
+        assert live.json()["status"] == "ok"
 
-            ready = http.get("/health/ready")
-            assert ready.status_code == 200
-            body = ready.json()
-            assert body["status"] == "ok"
-            assert set(body["dependencies"]) == {
-                "postgres",
-                "redis",
-                "qdrant",
-                "embeddings",
-            }
+        ready = http.get("/health/ready")
+        assert ready.status_code == 200
+        body = ready.json()
+        assert body["status"] == "ok"
+        assert set(body["dependencies"]) == {
+            "postgres",
+            "redis",
+            "qdrant",
+            "embeddings",
+        }

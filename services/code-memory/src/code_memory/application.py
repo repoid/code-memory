@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -7,6 +8,9 @@ from code_memory.embeddings import UnslothEmbeddingProvider
 from code_memory.health import HealthChecker
 
 logger = logging.getLogger(__name__)
+
+STARTUP_RETRY_ATTEMPTS = 30
+STARTUP_RETRY_INTERVAL_SECONDS = 5.0
 
 
 class Application:
@@ -45,17 +49,31 @@ class Application:
         )
 
         failures: list[str] = []
-        for name, client in (
-            ("postgres", self.postgres),
-            ("redis", self.redis),
-            ("qdrant", self.qdrant),
-            ("embeddings", self.embeddings),
-        ):
-            try:
-                await client.check()
-            except Exception as exc:  # noqa: BLE001
-                failures.append(name)
-                logger.error("Dependency check failed for %s: %s", name, type(exc).__name__)
+        for attempt in range(1, STARTUP_RETRY_ATTEMPTS + 1):
+            failures = []
+            for name, client in (
+                ("postgres", self.postgres),
+                ("redis", self.redis),
+                ("qdrant", self.qdrant),
+                ("embeddings", self.embeddings),
+            ):
+                try:
+                    await client.check()
+                except Exception as exc:  # noqa: BLE001
+                    if name not in failures:
+                        failures.append(name)
+                    logger.warning(
+                        "Dependency check failed for %s (attempt %d/%d): %s",
+                        name,
+                        attempt,
+                        STARTUP_RETRY_ATTEMPTS,
+                        type(exc).__name__,
+                    )
+
+            if not failures:
+                break
+            if attempt < STARTUP_RETRY_ATTEMPTS:
+                await asyncio.sleep(STARTUP_RETRY_INTERVAL_SECONDS)
 
         if failures:
             await self.shutdown()

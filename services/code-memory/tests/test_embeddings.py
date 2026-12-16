@@ -18,7 +18,7 @@ def _provider() -> UnslothEmbeddingProvider:
         )
 
 
-def _response(vectors: list[list[float]], total_tokens: int | None = 12):
+def _response(vectors: list[list[float]], total_tokens: int | None = 12) -> SimpleNamespace:
     return SimpleNamespace(
         data=[SimpleNamespace(embedding=v) for v in vectors],
         model="unsloth/Qwen3-Embedding-0.6B",
@@ -26,7 +26,7 @@ def _response(vectors: list[list[float]], total_tokens: int | None = 12):
     )
 
 
-async def test_embed_formats_request_and_validates_response():
+async def test_embed_formats_request_and_validates_response() -> None:
     provider = _provider()
     provider._client = AsyncMock()
     provider._client.embeddings.create.return_value = _response([VALID_VECTOR, VALID_VECTOR])
@@ -43,7 +43,7 @@ async def test_embed_formats_request_and_validates_response():
     await provider.close()
 
 
-async def test_embed_rejects_wrong_dimension():
+async def test_embed_rejects_wrong_dimension() -> None:
     provider = _provider()
     provider._client = AsyncMock()
     provider._client.embeddings.create.return_value = _response([[0.1] * 512])
@@ -52,7 +52,7 @@ async def test_embed_rejects_wrong_dimension():
         await provider.embed(["hello"])
 
 
-async def test_embed_rejects_empty_vector():
+async def test_embed_rejects_empty_vector() -> None:
     provider = _provider()
     provider._client = AsyncMock()
     provider._client.embeddings.create.return_value = _response([[]])
@@ -61,7 +61,7 @@ async def test_embed_rejects_empty_vector():
         await provider.embed(["hello"])
 
 
-async def test_embed_rejects_count_mismatch():
+async def test_embed_rejects_count_mismatch() -> None:
     provider = _provider()
     provider._client = AsyncMock()
     provider._client.embeddings.create.return_value = _response([VALID_VECTOR])
@@ -70,20 +70,22 @@ async def test_embed_rejects_count_mismatch():
         await provider.embed(["a", "b"])
 
 
-async def test_embed_rejects_empty_input():
+async def test_embed_rejects_empty_input() -> None:
     provider = _provider()
     with pytest.raises(EmbeddingError):
         await provider.embed([])
 
 
-async def test_embed_handles_api_errors_without_leaking_key():
+async def test_embed_handles_api_errors_without_leaking_key() -> None:
+    import httpx2
     import openai
 
     provider = _provider()
     provider._client = AsyncMock()
-    request = AsyncMock()
+    request = httpx2.Request("POST", "http://unsloth:8000/v1/embeddings")
+    response = httpx2.Response(401, request=request)
     provider._client.embeddings.create.side_effect = openai.APIStatusError(
-        "bad", response=SimpleNamespace(status_code=401), body=None
+        "bad", response=response, body=None
     )
 
     with pytest.raises(EmbeddingError) as exc_info:
@@ -92,18 +94,20 @@ async def test_embed_handles_api_errors_without_leaking_key():
     assert "401" in str(exc_info.value)
 
 
-async def test_embed_handles_timeout():
+async def test_embed_handles_timeout() -> None:
+    import httpx2
     import openai
 
     provider = _provider()
     provider._client = AsyncMock()
-    provider._client.embeddings.create.side_effect = openai.APITimeoutError(request=None)
+    request = httpx2.Request("POST", "http://unsloth:8000/v1/embeddings")
+    provider._client.embeddings.create.side_effect = openai.APITimeoutError(request)
 
     with pytest.raises(EmbeddingError, match="timed out"):
         await provider.embed(["hello"])
 
 
-async def test_check_uses_model_list_not_embeddings():
+async def test_check_uses_model_list_not_embeddings() -> None:
     provider = _provider()
     provider._client = AsyncMock()
     provider._client.models.list.return_value = SimpleNamespace(

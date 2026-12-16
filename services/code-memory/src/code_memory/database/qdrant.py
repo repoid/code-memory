@@ -1,5 +1,6 @@
 import logging
 from types import TracebackType
+from typing import Self
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -34,7 +35,7 @@ class QdrantDatabase:
                 collection_status[name] = "present"
             except UnexpectedResponse:
                 collection_status[name] = "missing"
-            except Exception:
+            except Exception:  # noqa: BLE001
                 collection_status[name] = "error"
         logger.info(
             "Qdrant connectivity check passed; collections: %s",
@@ -46,7 +47,7 @@ class QdrantDatabase:
         await self._client.close()
         logger.info("Qdrant client closed")
 
-    async def __aenter__(self) -> "QdrantDatabase":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(

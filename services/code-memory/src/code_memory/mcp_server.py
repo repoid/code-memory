@@ -1,7 +1,8 @@
 import logging
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any
 
 from fastmcp import FastMCP
 from starlette.requests import Request

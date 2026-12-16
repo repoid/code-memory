@@ -1,5 +1,6 @@
 import logging
 from types import TracebackType
+from typing import Self
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -29,7 +30,7 @@ class PostgresDatabase:
         await self._engine.dispose()
         logger.info("PostgreSQL engine disposed")
 
-    async def __aenter__(self) -> "PostgresDatabase":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(

@@ -62,9 +62,7 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_embedding_dimensions(cls, value: int) -> int:
         if value != REQUIRED_EMBEDDING_DIMENSIONS:
-            raise ValueError(
-                f"EMBEDDING_DIMENSIONS must be {REQUIRED_EMBEDDING_DIMENSIONS}"
-            )
+            raise ValueError(f"EMBEDDING_DIMENSIONS must be {REQUIRED_EMBEDDING_DIMENSIONS}")
         return value
 
     @property
