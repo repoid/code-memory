@@ -6,13 +6,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
 from code_memory.config import load_settings
+from code_memory.db_models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-target_metadata = None
+target_metadata = Base.metadata
 
 
 def _database_url() -> str:
