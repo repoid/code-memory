@@ -16,7 +16,12 @@ defaults are **proposals, not approvals**.
 | OQ-8 | **Qdrant collection creation ownership.** Should the service create collections idempotently at startup (current proposal), or should an operator/script own it? | Service creates if missing at startup (derived state, allowed under ADR-006). | M2 startup code | Operator-owned creation means M2 startup must *report* missing collections (like today's `check()`) and degrade readiness. |
 | OQ-9 | **Local-only repository identity.** A path-derived key was rejected (relocation would change identity). Proposed replacement (data-model.md §2): `local:<random-uuid7-token>` generated once at registration, stored in `canonical_key`, path-independent; optional `.code-memory` marker file in the checkout for duplicate-registration prevention, with fail-closed behavior when the marker is missing/stale. Approve the scheme and the marker-file mechanism? | Yes, as specified in data-model.md §2 (prefix reserved against collisions; marker never committed; lost marker requires explicit operator key or explicit new-registration confirmation). | M2 registry API (Step 4) | A different scheme changes key format and duplicate-detection mechanics only; no schema impact before first data. Without any duplicate-prevention mechanism, two registrations of one local checkout create two repositories. |
 | OQ-10 | **Memory TTL vs. importance.** Is `expires_at` (proposed nullable TTL) the right lifecycle control for memories, or should eviction be importance-based with no explicit TTL? | Keep nullable `expires_at` (explicit, simple); importance-based eviction deferred. | M2 sweep job | Importance-based eviction changes the sweep job design, not the schema. |
-| OQ-11 | **Cross-project repository sharing.** `canonical_key` is globally unique (data-model.md §2), so one remote repository can be registered under exactly one project. The design treats this as an intentional invariant (single ownership chain for scopes, retrieval, and reconciliation). Confirm, or decide a sharing model. | Keep global uniqueness as an intentional invariant. | Nothing in M2 | Sharing would require either project-scoped `canonical_key` uniqueness (allowing duplicate repository rows for one remote — duplicating data and complicating isolation) or a join/alias table; both are redesigns, and the review explicitly forbids silently relaxing the current constraint. |
+
+## Resolved
+
+| ID | Decision | Decided | Outcome |
+| --- | --- | --- | --- |
+| OQ-11 | **Cross-project repository sharing.** | 2026-12-16 (owner) | **APPROVED / RESOLVED.** Owner decision (authoritative, not a proposal): *Global `canonical_key` uniqueness — one remote repository belongs to exactly one Code Memory project.* A single canonical remote repository identity may belong to exactly one project; multiple repositories per project remain supported. No repository sharing, aliases, or cross-project ownership are introduced. Repository relocation does not change canonical identity. The invariant is database-enforced by the global unique constraint `uq_repositories_canonical_key` on `repositories.canonical_key` (data-model.md §2) and recorded in ADR-004. History: the question was raised when the review required documenting that global uniqueness is intentional; the design proposal ("keep global uniqueness as an intentional invariant") was approved by the owner as stated. |
 
 ## Risks
 
@@ -35,7 +40,8 @@ defaults are **proposals, not approvals**.
 2. UUIDv7 application-generated ids = Qdrant point ids (ADR-003).
 3. Shared collections + payload isolation (ADR-002).
 4. `canonical_key` repository identity, path as metadata (ADR-004); global uniqueness is
-   an intentional invariant (OQ-11 asks for confirmation, not permission to change it).
+   **owner-approved** (OQ-11 resolved 2026-12-16 — see "Resolved" below): one remote
+   repository belongs to exactly one project.
 5. Explicit Alembic migrations, no startup auto-apply (ADR-006).
 6. Global scope = explicit NULL ownership, never "default project" (ownership doc §1).
 7. No implicit cross-project fallback search (ownership doc §Layer 1).

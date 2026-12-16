@@ -111,13 +111,17 @@ cannot change its identity (a path-hash scheme was explicitly rejected for exact
 reason). Duplicate-registration prevention and marker-file semantics are specified in
 data-model.md §2; implementation is M2 Step 4, pending OQ-9 approval.
 
-**Global-uniqueness invariant.** `canonical_key` is unique instance-wide, not per
-project: one remote repository is registered under exactly one project. This is
-intentional — every ownership chain (branches, runs, chunks, memories, doc sources) and
-every Qdrant payload resolves through a single `repository_id`, and duplicate
-registrations of one remote would split or duplicate scope. Owner confirmation is
-tracked as OQ-11; the constraint is **not** to be relaxed to project-scoped uniqueness
-without an approved redesign.
+**Global-uniqueness invariant (owner-approved; OQ-11 resolved 2026-12-16).** `canonical_key`
+is unique instance-wide, not per project: one remote repository is registered under
+exactly one project. This is an authoritative owner decision, not a proposal — every
+ownership chain (branches, runs, chunks, memories, doc sources) and every Qdrant payload
+resolves through a single `repository_id`, and duplicate registrations of one remote
+would split or duplicate scope. The invariant is database-enforced by
+`uq_repositories_canonical_key` (data-model.md §2); duplicate registration is rejected
+at the database level, and no sharing, alias, or cross-project ownership mechanism
+exists. Multiple repositories per project remain supported, and relocation never changes
+canonical identity. The constraint is **not** to be relaxed to project-scoped uniqueness
+without a new owner decision.
 
 ---
 

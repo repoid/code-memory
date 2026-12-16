@@ -53,7 +53,8 @@ operations and may change when a checkout is moved or re-cloned.
 
 Constraints / indexes:
 
-- `UNIQUE (canonical_key)` — `uq_repositories_canonical_key`.
+- `UNIQUE (canonical_key)` — `uq_repositories_canonical_key`. **Global** uniqueness
+  across all projects (owner-approved invariant, OQ-11 resolved 2026-12-16; see below).
 - `UNIQUE (project_id, id)` — `uk_repositories_project_id`. Composite key enabling the
   `(project_id, repository_id)` composite FK used by scoped children (branch/memories).
 - `INDEX (project_id)` — `ix_repositories_project_id`.
@@ -64,14 +65,26 @@ Constraints / indexes:
 `id` and `canonical_key` never change, so branches, indexing runs, chunks, memories and
 Qdrant points remain valid across relocations.
 
-**Global-uniqueness invariant (intentional)**: `canonical_key` is unique **globally,
-not per project**. A given remote repository can therefore be registered under exactly
-one project. This is a deliberate architectural invariant, not an oversight: all
-repository-owned data (branches, runs, chunks, memories, doc sources) hangs off a
-single `repository_id`, and registering the same remote under two projects would create
-scope ambiguity for retrieval, isolation, and Qdrant reconciliation. If the owner ever
-requires one remote repository shared across projects, that is a redesign (tracked as
-OQ-11), **not** a relaxation of this uniqueness constraint.
+**Global-uniqueness invariant (owner-approved, OQ-11 resolved 2026-12-16)**:
+`canonical_key` is unique **globally, not per project**, enforced by the database via
+the unique constraint `UNIQUE (canonical_key)` — index `uq_repositories_canonical_key`
+on `repositories.canonical_key` (see §2 constraints above). Uniqueness applies **across
+all projects**: a single canonical remote repository identity may belong to exactly one
+Code Memory project, and multiple repositories per project remain supported. This is an
+authoritative architectural decision, not a proposal: all repository-owned data
+(branches, runs, chunks, memories, doc sources) hangs off a single `repository_id`, and
+registering the same remote under two projects would create scope ambiguity for
+retrieval, isolation, and Qdrant reconciliation.
+
+**Duplicate registration behavior**: attempting to register a remote whose
+`canonical_key` already exists is rejected by `uq_repositories_canonical_key` at the
+database level — there is no silent re-pointing, upsert-over-existing, second row,
+alias, or sharing mechanism. The existing registration is returned/kept as-is; a
+different project cannot claim the same remote. Repository relocation (moving or
+re-cloning a checkout) updates `local_path` only and never changes `canonical_key`, so
+it can never produce a duplicate or orphan identity. If cross-project sharing of one
+remote is ever required, that is a redesign requiring a new owner decision (OQ-11 is
+closed; a successor question would be needed), **not** a relaxation of this constraint.
 
 **Local-only repository identity (proposed — pending owner approval, OQ-9)**. A
 repository with no remote (`remote_url IS NULL`) cannot derive a `canonical_key` from

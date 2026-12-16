@@ -98,8 +98,8 @@ repository with children) is rejected until explicit cleanup.
   same repository at different paths are the same entity; relocating a checkout updates
   `local_path` only. This prevents path-collision scope confusion and makes relocation a
   metadata update, not a data migration. Because `canonical_key` is globally unique, one
-  remote repository is registered under exactly one project (intentional invariant; see
-  data-model.md §2 and OQ-11).
+  remote repository is registered under exactly one project (owner-approved invariant;
+  OQ-11 resolved 2026-12-16 — see data-model.md §2 and ADR-004).
 - **Local-only identity is path-independent too.** Remote-less repositories get a
   `local:<random-token>` key generated once at registration — never derived from the
   path — so relocation cannot fragment identity (proposed scheme and marker-file
