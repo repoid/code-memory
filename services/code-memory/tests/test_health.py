@@ -72,12 +72,175 @@ async def test_startup_fails_when_dependency_unreachable() -> None:
     ):
         application = app_module.Application(_settings())
         with (
-            patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.0),
-            patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0),
+            patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.3),
+            patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.01),
             pytest.raises(RuntimeError, match="qdrant"),
         ):
             await application.startup()
     assert application.started is False
+
+
+async def test_startup_fails_immediately_when_deadline_zero() -> None:
+    import code_memory.application as app_module
+
+    checks: list[str] = []
+
+    class RecordingClient(FakeClient):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self.name = name
+
+        async def check(self) -> dict[str, bool]:
+            checks.append(self.name)
+            return {"ok": True}
+
+    with (
+        patch.object(app_module, "PostgresDatabase", lambda url: RecordingClient("postgres")),
+        patch.object(app_module, "RedisDatabase", lambda url: RecordingClient("redis")),
+        patch.object(app_module, "QdrantDatabase", lambda *a, **k: RecordingClient("qdrant")),
+        patch.object(
+            app_module, "UnslothEmbeddingProvider", lambda **k: RecordingClient("embeddings")
+        ),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.0),
+        pytest.raises(RuntimeError, match="deadline"),
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    assert application.started is False
+    assert checks == []  # no dependency check started after the deadline expired
+
+
+async def test_startup_check_timeout_capped_by_remaining_budget() -> None:
+    import asyncio
+    import time
+
+    import code_memory.application as app_module
+
+    class HangingClient(FakeClient):
+        async def check(self) -> dict[str, bool]:
+            await asyncio.sleep(30)
+            return {"ok": True}
+
+    with (
+        patch.object(app_module, "PostgresDatabase", return_value=HangingClient()),
+        patch.object(app_module, "RedisDatabase", return_value=FakeClient()),
+        patch.object(app_module, "QdrantDatabase", return_value=FakeClient()),
+        patch.object(app_module, "UnslothEmbeddingProvider", return_value=FakeClient()),
+        # Per-check timeout is far larger than the remaining startup budget;
+        # the check must still be cut off by the remaining budget.
+        patch.object(app_module, "DEPENDENCY_CHECK_TIMEOUT_SECONDS", 30.0),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.25),
+        patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0),
+        pytest.raises(RuntimeError),
+    ):
+        application = app_module.Application(_settings())
+        started = time.monotonic()
+        await application.startup()
+
+    assert application.started is False
+    assert time.monotonic() - started < 5.0  # far below the 30s per-check timeout
+
+
+async def test_startup_rounds_cannot_exceed_deadline_by_full_round() -> None:
+    import asyncio
+    import time
+
+    import code_memory.application as app_module
+
+    class HangingClient(FakeClient):
+        async def check(self) -> dict[str, bool]:
+            await asyncio.sleep(30)
+            return {"ok": True}
+
+    with (
+        patch.object(app_module, "PostgresDatabase", return_value=HangingClient()),
+        patch.object(app_module, "RedisDatabase", return_value=HangingClient()),
+        patch.object(app_module, "QdrantDatabase", return_value=HangingClient()),
+        patch.object(app_module, "UnslothEmbeddingProvider", return_value=HangingClient()),
+        patch.object(app_module, "DEPENDENCY_CHECK_TIMEOUT_SECONDS", 0.2),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.35),
+        patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0),
+        pytest.raises(RuntimeError),
+    ):
+        application = app_module.Application(_settings())
+        started = time.monotonic()
+        await application.startup()
+
+    elapsed = time.monotonic() - started
+    assert application.started is False
+    # Sequential checks must not add one full retry round (4 x 0.2s = 0.8s).
+    assert elapsed < 0.6, f"startup overran the deadline by a full round: {elapsed:.2f}s"
+
+
+async def test_startup_cannot_succeed_after_deadline_expires_during_final_check() -> None:
+    import code_memory.application as app_module
+
+    class Clock:
+        def __init__(self) -> None:
+            self.t = 0.0
+
+        def monotonic(self) -> float:
+            return self.t
+
+    class SlowClient(FakeClient):
+        def __init__(self, clock: Clock, advance: float) -> None:
+            super().__init__()
+            self.clock = clock
+            self.advance = advance
+
+        async def check(self) -> dict[str, bool]:
+            self.clock.t += self.advance  # succeeds, but consumes startup budget
+            return {"ok": True}
+
+    clock = Clock()
+    with (
+        patch.object(app_module, "time", clock),
+        patch.object(app_module, "PostgresDatabase", lambda url: SlowClient(clock, 0.4)),
+        patch.object(app_module, "RedisDatabase", lambda url: SlowClient(clock, 0.3)),
+        patch.object(app_module, "QdrantDatabase", lambda *a, **k: SlowClient(clock, 0.2)),
+        patch.object(app_module, "UnslothEmbeddingProvider", lambda **k: SlowClient(clock, 0.3)),
+        patch.object(app_module, "DEPENDENCY_CHECK_TIMEOUT_SECONDS", 10.0),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 1.0),
+        pytest.raises(RuntimeError, match="deadline"),
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    # Every check "succeeded", but the deadline expired during the final one.
+    assert application.started is False
+
+
+async def test_startup_retries_until_dependency_available_before_deadline() -> None:
+    import code_memory.application as app_module
+
+    class EventuallyAvailableClient(FakeClient):
+        def __init__(self, fail_until: int) -> None:
+            super().__init__()
+            self.calls = 0
+            self.fail_until = fail_until
+
+        async def check(self) -> dict[str, bool]:
+            self.calls += 1
+            if self.calls <= self.fail_until:
+                raise ConnectionError("not ready yet")
+            return {"ok": True}
+
+    flaky = EventuallyAvailableClient(fail_until=2)
+    with (
+        patch.object(app_module, "PostgresDatabase", return_value=FakeClient()),
+        patch.object(app_module, "RedisDatabase", return_value=FakeClient()),
+        patch.object(app_module, "QdrantDatabase", return_value=flaky),
+        patch.object(app_module, "UnslothEmbeddingProvider", return_value=FakeClient()),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 5.0),
+        patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.01),
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    assert application.started is True
+    assert flaky.calls == 3
+    await application.shutdown()
 
 
 async def test_startup_check_timeout_is_bounded() -> None:
