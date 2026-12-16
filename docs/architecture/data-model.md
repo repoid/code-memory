@@ -93,10 +93,28 @@ existing, second row, alias, or sharing mechanism anywhere in this contract.
    already knows this value, so echoing it discloses nothing new). The response does
    **not** include the existing repository's `project_id`, owning project, record, or
    any metadata: the service resolves the existing row internally to make the
-   same-project/different-project decision, and the conflict must not become an
-   existence or ownership oracle for repositories belonging to other projects. The
-   existing repository's project and metadata are never changed, and no second row is
-   created.
+   same-project/different-project decision. The existing repository's project and
+   metadata are never changed, and no second row is created.
+
+   **What this guarantees — and what it does not.** Two distinct disclosure concerns
+   must not be conflated:
+
+   - **Ownership and metadata confidentiality (guaranteed by this contract):** the
+     caller never learns the existing repository's `project_id`, owning project,
+     record, or metadata, and the conflict cannot be used to retrieve or probe another
+     project's data.
+   - **Global registration-existence disclosure (inherent to the current behavior):**
+     returning `repository_identity_conflict` at all necessarily tells the caller that
+     the submitted canonical identity is already registered *somewhere* in the instance,
+     even though nothing about *where* or *to whom* is disclosed. This contract does
+     **not** claim to prevent that; the distinction between "unregistered key" and
+     "registered in another project" is observable through the response code itself.
+
+   Preventing global registration-existence disclosure (e.g. by making the conflict
+   indistinguishable from another outcome, rate-limiting, or requiring authorization
+   context before conflict semantics apply) would require a **separate security/API
+   design decision** and is explicitly out of scope here — it is not introduced,
+   authorized, or decided by this contract.
 3. **Relocation — explicit update only.** Moving or re-cloning a checkout uses an
    explicit update operation that changes `local_path` only. `id` and `canonical_key`
    are preserved, so branches, runs, chunks, memories, and Qdrant points stay valid and

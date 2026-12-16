@@ -72,8 +72,11 @@ approval.** Ordered so each step is independently reviewable and testable.
   `local_path`/metadata); different-project duplicate → structured
   `repository_identity_conflict` identifying only the caller-submitted canonical
   identity — no existing `project_id`, owning project, record, or metadata disclosed,
-  and no existence/ownership oracle for other projects' repositories (the existing row
-  is resolved internally); relocation → explicit update of `local_path` only, identity
+  and no ownership disclosure or cross-project data retrieval (the existing row is
+  resolved internally). Note: the conflict response inherently reveals that the
+  submitted identity is registered *somewhere*; preventing global
+  registration-existence disclosure is a separate security/API decision, out of scope
+  here (data-model.md §2). Relocation → explicit update of `local_path` only, identity
   preserved; concurrency → on `uq_repositories_canonical_key` violation roll back,
   re-resolve the existing identity internally, and apply the same contract; raw DB
   exceptions never escape the service API.
@@ -87,7 +90,9 @@ approval.** Ordered so each step is independently reviewable and testable.
   - same-project duplicate registration returns the existing record unchanged;
   - different-project duplicate registration returns a structured identity conflict
     (echoing only the submitted canonical identity; no existing `project_id`/record/
-    metadata in the response) and leaves the existing row untouched (no new row);
+    metadata in the response — tests verify ownership/metadata confidentiality only,
+    not the absence of an existence oracle, which is inherent to the conflict outcome)
+    and leaves the existing row untouched (no new row);
   - duplicate registration does not silently change `local_path` or other metadata;
   - concurrent duplicate registrations cannot create multiple rows (constraint wins;
     violation path rolls back, re-resolves, and yields idempotent/conflict result —
