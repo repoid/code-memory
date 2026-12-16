@@ -76,15 +76,40 @@ authoritative architectural decision, not a proposal: all repository-owned data
 registering the same remote under two projects would create scope ambiguity for
 retrieval, isolation, and Qdrant reconciliation.
 
-**Duplicate registration behavior**: attempting to register a remote whose
-`canonical_key` already exists is rejected by `uq_repositories_canonical_key` at the
-database level — there is no silent re-pointing, upsert-over-existing, second row,
-alias, or sharing mechanism. The existing registration is returned/kept as-is; a
-different project cannot claim the same remote. Repository relocation (moving or
-re-cloning a checkout) updates `local_path` only and never changes `canonical_key`, so
-it can never produce a duplicate or orphan identity. If cross-project sharing of one
-remote is ever required, that is a redesign requiring a new owner decision (OQ-11 is
-closed; a successor question would be needed), **not** a relaxation of this constraint.
+**Duplicate registration contract (remote-backed repositories)**. The database unique
+constraint `uq_repositories_canonical_key` is the authoritative guard; the application
+defines the exact behavior around it. There is no silent re-pointing, upsert-over-
+existing, second row, alias, or sharing mechanism anywhere in this contract.
+
+1. **Same `canonical_key`, same project — idempotent.** Registration returns the
+   existing repository registration **unchanged**. Nothing is overwritten: `local_path`,
+   `name`, `description`, `remote_url`, and every other column keep their stored values.
+   Metadata changes require explicit update operations (separate from registration).
+2. **Same `canonical_key`, different project — structured conflict.** The service
+   returns a structured repository-identity conflict (e.g. `repository_identity_conflict`
+   carrying the existing `project_id` reference and the `canonical_key`; the existing
+   row's full record and ownership are **not** disclosed as if the caller owns it). The
+   existing repository's project and metadata are never changed, and no second row is
+   created.
+3. **Relocation — explicit update only.** Moving or re-cloning a checkout uses an
+   explicit update operation that changes `local_path` only. `id` and `canonical_key`
+   are preserved, so branches, runs, chunks, memories, and Qdrant points stay valid and
+   no duplicate or orphan identity can result.
+4. **Concurrency — the constraint wins.** Concurrent registrations of the same
+   `canonical_key` must never create duplicate rows: the global PostgreSQL unique
+   constraint remains authoritative. On a uniqueness violation the failed transaction is
+   rolled back, the existing canonical identity is re-resolved, and the
+   same-project/different-project behavior of cases 1–2 is applied to the retry path.
+   Raw database exceptions are never exposed through the service API — callers receive
+   only the structured idempotent-success or conflict result.
+
+This contract applies to **remote-backed** repositories only. Local-only repository
+identity (no remote) is a separate, unapproved proposal — see the OQ-9 section below;
+its duplicate semantics are deliberately not merged into this contract.
+
+If cross-project sharing of one remote is ever required, that is a redesign requiring a
+new owner decision (OQ-11 is closed; a successor question would be needed), **not** a
+relaxation of this constraint.
 
 **Local-only repository identity (proposed — pending owner approval, OQ-9)**. A
 repository with no remote (`remote_url IS NULL`) cannot derive a `canonical_key` from

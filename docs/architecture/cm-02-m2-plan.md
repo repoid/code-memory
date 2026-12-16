@@ -65,15 +65,33 @@ approval.** Ordered so each step is independently reviewable and testable.
 
 - Create/list/get/update services for the three registry entities; `canonical_key`
   normalization + secret-free URL validation (ADR-004); `local_path` validated against
-  `WORKSPACE_ROOT`. Local-only repository identity per data-model.md §2
-  (`local:<random-uuid7-token>` + optional `.code-memory` marker; pending OQ-9
-  approval — implement behind the approved scheme only).
+  `WORKSPACE_ROOT`.
+- Remote-backed registration implements the duplicate-registration contract in
+  data-model.md §2 exactly: same-project duplicate → idempotent return of the existing
+  row, unchanged (no overwrite of `local_path`/metadata); different-project duplicate →
+  structured `repository_identity_conflict` (no disclosure of the existing row as the
+  caller's, no mutation, no second row); relocation → explicit update of `local_path`
+  only, identity preserved; concurrency → on `uq_repositories_canonical_key` violation
+  roll back, re-resolve the existing identity, and apply the same contract; raw DB
+  exceptions never escape the service API.
+- Local-only repository identity per data-model.md §2
+  (`local:<random-uuid7-token>` + optional `.code-memory` marker) is **separate and
+  unapproved (OQ-9 pending)**: implement behind the approved scheme only, and keep its
+  tests out of the remote-backed registration contract above.
 - Isolation helpers: resolve `(project, repository)` from explicit identity; error on
   unknown/ambiguous identity. No filesystem auto-discovery.
-- Tests: unit + integration (testcontainers or compose-backed) covering relocation
-  (local_path update keeps identity), duplicate registration (incl. marker-present and
-  marker-missing local-only cases, fail-closed on unknown marker key), cross-project
-  access rejection.
+- Tests: unit + integration (testcontainers or compose-backed) covering:
+  - same-project duplicate registration returns the existing record unchanged;
+  - different-project duplicate registration returns a structured identity conflict
+    and leaves the existing row untouched (no new row);
+  - duplicate registration does not silently change `local_path` or other metadata;
+  - concurrent duplicate registrations cannot create multiple rows (constraint wins;
+    violation path rolls back, re-resolves, and yields idempotent/conflict result —
+    no raw DB exception surfaced);
+  - explicit relocation updates `local_path` without changing `id`/`canonical_key`;
+  - cross-project access rejection;
+  - local-only cases (marker-present idempotent reuse, marker-missing, fail-closed on
+    unknown marker key) — only once OQ-9 is approved, kept separate from the above.
 
 ## Step 5 — Indexing-run and chunk persistence
 
