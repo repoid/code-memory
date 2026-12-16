@@ -78,12 +78,11 @@ class Application:
     async def _verify_dependencies(self) -> None:
         deadline = time.monotonic() + STARTUP_DEADLINE_SECONDS
         attempt = 0
-        known_failures: list[str] = []
 
         while True:
             attempt += 1
             failures: list[str] = []
-            complete = True
+            unchecked: list[str] = []
             for name, client in (
                 ("postgres", self.postgres),
                 ("redis", self.redis),
@@ -94,30 +93,34 @@ class Application:
                     continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    complete = False
-                    break
+                    unchecked.append(name)
+                    continue
                 try:
                     await self._check_dependency(name, client, remaining)
                 except RuntimeError as exc:
                     failures.append(name)
                     logger.warning("Startup check (attempt %d): %s", attempt, exc)
 
-            if failures:
-                known_failures = failures
-            elif complete:
-                known_failures = []
-
-            if complete and not failures and time.monotonic() < deadline:
+            if not failures and not unchecked and time.monotonic() < deadline:
                 return
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not complete:
-                if known_failures:
+            if failures:
+                if unchecked:
                     raise RuntimeError(
-                        "Required dependencies unreachable at startup: " + ", ".join(known_failures)
+                        "Dependency verification incomplete at startup deadline; "
+                        f"unreachable: {', '.join(failures)}; "
+                        f"not verified: {', '.join(unchecked)}"
                     )
-                raise RuntimeError("Startup deadline exceeded during dependency verification")
-            await asyncio.sleep(min(STARTUP_RETRY_INTERVAL_SECONDS, remaining))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "Required dependencies unreachable at startup: " + ", ".join(failures)
+                    )
+                await asyncio.sleep(min(STARTUP_RETRY_INTERVAL_SECONDS, remaining))
+                continue
+
+            detail = f"; not verified: {', '.join(unchecked)}" if unchecked else ""
+            raise RuntimeError("Startup deadline exceeded during dependency verification" + detail)
 
     async def _shutdown_quietly(self) -> None:
         """Close partially initialized clients without masking the original error."""

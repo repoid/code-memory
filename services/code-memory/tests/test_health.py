@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
@@ -208,6 +209,121 @@ async def test_startup_cannot_succeed_after_deadline_expires_during_final_check(
         await application.startup()
 
     # Every check "succeeded", but the deadline expired during the final one.
+    assert application.started is False
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def monotonic(self) -> float:
+        return self.t
+
+
+class _AdvancingClient(FakeClient):
+    def __init__(self, clock: _Clock, advance: float, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.clock = clock
+        self.advance = advance
+
+    async def check(self) -> dict[str, bool]:
+        self.clock.t += self.advance
+        if self.fail:
+            raise ConnectionError("dependency not reachable")
+        return {"ok": True}
+
+
+def _patch_startup_clients(clock: _Clock, clients: list[_AdvancingClient]) -> ExitStack:
+    import code_memory.application as app_module
+
+    stack = ExitStack()
+    stack.enter_context(patch.object(app_module, "time", clock))
+    stack.enter_context(patch.object(app_module, "PostgresDatabase", lambda url: clients[0]))
+    stack.enter_context(patch.object(app_module, "RedisDatabase", lambda url: clients[1]))
+    stack.enter_context(patch.object(app_module, "QdrantDatabase", lambda *a, **k: clients[2]))
+    stack.enter_context(
+        patch.object(app_module, "UnslothEmbeddingProvider", lambda **k: clients[3])
+    )
+    stack.enter_context(patch.object(app_module, "DEPENDENCY_CHECK_TIMEOUT_SECONDS", 10.0))
+    stack.enter_context(patch.object(app_module, "STARTUP_RETRY_INTERVAL_SECONDS", 0.0))
+    return stack
+
+
+async def test_stale_failure_not_reported_when_round_interrupted() -> None:
+    import code_memory.application as app_module
+
+    clock = _Clock()
+    # Round 1: embeddings fails; the others pass but consume most of the budget.
+    # Round 2 starts past the deadline, so embeddings is never re-checked.
+    clients = [
+        _AdvancingClient(clock, 0.4),
+        _AdvancingClient(clock, 0.3),
+        _AdvancingClient(clock, 0.2),
+        _AdvancingClient(clock, 0.0, fail=True),
+    ]
+    with (
+        _patch_startup_clients(clock, clients),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 1.0),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    message = str(exc_info.value)
+    assert "unreachable" not in message  # stale embeddings failure not reported
+    assert "not verified: redis, qdrant, embeddings" in message
+    assert application.started is False
+
+
+async def test_current_round_failure_reported_accurately_in_incomplete_round() -> None:
+    import code_memory.application as app_module
+
+    clock = _Clock()
+    # Round 1: postgres fails immediately; embeddings is left unchecked when
+    # the deadline expires mid-round.
+    clients = [
+        _AdvancingClient(clock, 0.0, fail=True),
+        _AdvancingClient(clock, 0.3),
+        _AdvancingClient(clock, 0.3),
+        _AdvancingClient(clock, 0.0),
+    ]
+    with (
+        _patch_startup_clients(clock, clients),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.5),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    message = str(exc_info.value)
+    assert "unreachable: postgres" in message
+    assert "not verified: embeddings" in message
+    assert "deadline" in message
+    assert application.started is False
+
+
+async def test_deadline_expiry_without_failures_reports_incomplete_not_unreachable() -> None:
+    import code_memory.application as app_module
+
+    clock = _Clock()
+    # All checked dependencies pass; the deadline expires before the last two.
+    clients = [
+        _AdvancingClient(clock, 0.4),
+        _AdvancingClient(clock, 0.2),
+        _AdvancingClient(clock, 0.0),
+        _AdvancingClient(clock, 0.0),
+    ]
+    with (
+        _patch_startup_clients(clock, clients),
+        patch.object(app_module, "STARTUP_DEADLINE_SECONDS", 0.5),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        application = app_module.Application(_settings())
+        await application.startup()
+
+    message = str(exc_info.value)
+    assert "unreachable" not in message
+    assert "not verified: qdrant, embeddings" in message
     assert application.started is False
 
 
