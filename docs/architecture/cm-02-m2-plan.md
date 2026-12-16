@@ -68,11 +68,14 @@ approval.** Ordered so each step is independently reviewable and testable.
   `WORKSPACE_ROOT`.
 - Remote-backed registration implements the duplicate-registration contract in
   data-model.md §2 exactly: same-project duplicate → idempotent return of the existing
-  row, unchanged (no overwrite of `local_path`/metadata); different-project duplicate →
-  structured `repository_identity_conflict` (no disclosure of the existing row as the
-  caller's, no mutation, no second row); relocation → explicit update of `local_path`
-  only, identity preserved; concurrency → on `uq_repositories_canonical_key` violation
-  roll back, re-resolve the existing identity, and apply the same contract; raw DB
+  row, unchanged, only within the caller's authorized project context (no overwrite of
+  `local_path`/metadata); different-project duplicate → structured
+  `repository_identity_conflict` identifying only the caller-submitted canonical
+  identity — no existing `project_id`, owning project, record, or metadata disclosed,
+  and no existence/ownership oracle for other projects' repositories (the existing row
+  is resolved internally); relocation → explicit update of `local_path` only, identity
+  preserved; concurrency → on `uq_repositories_canonical_key` violation roll back,
+  re-resolve the existing identity internally, and apply the same contract; raw DB
   exceptions never escape the service API.
 - Local-only repository identity per data-model.md §2
   (`local:<random-uuid7-token>` + optional `.code-memory` marker) is **separate and
@@ -83,7 +86,8 @@ approval.** Ordered so each step is independently reviewable and testable.
 - Tests: unit + integration (testcontainers or compose-backed) covering:
   - same-project duplicate registration returns the existing record unchanged;
   - different-project duplicate registration returns a structured identity conflict
-    and leaves the existing row untouched (no new row);
+    (echoing only the submitted canonical identity; no existing `project_id`/record/
+    metadata in the response) and leaves the existing row untouched (no new row);
   - duplicate registration does not silently change `local_path` or other metadata;
   - concurrent duplicate registrations cannot create multiple rows (constraint wins;
     violation path rolls back, re-resolves, and yields idempotent/conflict result —

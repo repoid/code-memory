@@ -82,13 +82,19 @@ defines the exact behavior around it. There is no silent re-pointing, upsert-ove
 existing, second row, alias, or sharing mechanism anywhere in this contract.
 
 1. **Same `canonical_key`, same project — idempotent.** Registration returns the
-   existing repository registration **unchanged**. Nothing is overwritten: `local_path`,
+   existing repository registration **unchanged**, and only within the caller's
+   authorized project context — the returned record is that project's own repository
+   row; no cross-project data is included. Nothing is overwritten: `local_path`,
    `name`, `description`, `remote_url`, and every other column keep their stored values.
    Metadata changes require explicit update operations (separate from registration).
 2. **Same `canonical_key`, different project — structured conflict.** The service
    returns a structured repository-identity conflict (e.g. `repository_identity_conflict`
-   carrying the existing `project_id` reference and the `canonical_key`; the existing
-   row's full record and ownership are **not** disclosed as if the caller owns it). The
+   identifying the **submitted** canonical identity as the conflicting one — the caller
+   already knows this value, so echoing it discloses nothing new). The response does
+   **not** include the existing repository's `project_id`, owning project, record, or
+   any metadata: the service resolves the existing row internally to make the
+   same-project/different-project decision, and the conflict must not become an
+   existence or ownership oracle for repositories belonging to other projects. The
    existing repository's project and metadata are never changed, and no second row is
    created.
 3. **Relocation — explicit update only.** Moving or re-cloning a checkout uses an
