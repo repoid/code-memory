@@ -200,9 +200,10 @@ changes its derived identity and fragments history. The proposed design is a
    is rewritten; if both are lost, the repository is genuinely unknown to the registry
    and only an explicit new registration (or administrative recovery from a backup) can
    re-establish it — the service never invents identity silently.
-6. **Status.** Design proposal only. No registration logic is implemented in CM-02-M1
-   and no files are created in user repositories; implementation belongs to CM-02-M2
-   Step 4, pending owner approval of the scheme (OQ-9).
+ 6. **Status.** Remote-backed registration is implemented in CM-02-M2 Step 4. The
+    local-only scheme remains a design proposal pending owner approval (OQ-9): no
+    local-only identity, no `.code-memory` marker handling, and no files are created in
+    user repositories.
 
 ## 3. `repository_branches`
 

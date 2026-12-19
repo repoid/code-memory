@@ -1,8 +1,9 @@
 # Code Memory — CM-02-M1 Persistence Architecture
 
-Status: **Design only — no implementation.** Nothing in this package authorizes adding
-dependencies, creating migrations, or writing code. It is the reviewable specification
-that CM-02-M2 will implement.
+Status: **Partially implemented.** CM-02-M2 Steps 1–4 are implemented (Alembic
+scaffolding, baseline migration `0001_baseline`, typed SQLAlchemy 2.x models, and the
+project/repository/branch registry services). Steps 5–8 are not started. This package
+remains the reviewable specification for the remaining steps.
 
 This package defines the PostgreSQL persistence layer for Code Memory: a single shared
 instance that serves multiple projects, with a data-driven project/repository registry,

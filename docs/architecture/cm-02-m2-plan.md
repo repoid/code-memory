@@ -1,9 +1,9 @@
 # CM-02-M2 Proposed Implementation Breakdown
 
-Implements the CM-02-M1 design. **Not started; scope and sequencing proposed for owner
-approval.** Ordered so each step is independently reviewable and testable.
+Implements the CM-02-M1 design. **Steps 1–4 implemented; Steps 5–8 not started.**
+Ordered so each step is independently reviewable and testable.
 
-## Step 1 — Alembic scaffolding
+## Step 1 — Alembic scaffolding (implemented)
 
 - Add `alembic>=1.13` to `services/code-memory/pyproject.toml` dependencies.
 - Create `services/code-memory/alembic.ini` + `alembic/` package using the existing
@@ -13,7 +13,7 @@ approval.** Ordered so each step is independently reviewable and testable.
 - Verify: `alembic current` runs against the compose Postgres and reports no versions.
   Service startup behavior unchanged (no auto-apply — ADR-006).
 
-## Step 2 — Baseline migration `0001_baseline`
+## Step 2 — Baseline migration `0001_baseline` (implemented)
 
 - Hand-written revision creating all eight tables, constraints, indexes exactly per
   [data-model.md](data-model.md): CHECK constraints (scope↔ownership, slug pattern,
@@ -50,7 +50,7 @@ approval.** Ordered so each step is independently reviewable and testable.
     rejected with chunks present; repository/project delete rejected with children;
     `documentation_chunks` cascade on source delete works.
 
-## Step 3 — SQLAlchemy 2.x models
+## Step 3 — SQLAlchemy 2.x models (implemented)
 
 - `services/code-memory/src/code_memory/db_models/` (or extend `database/`): typed
   `DeclarativeBase` + mapped classes for the eight entities, UUIDv7 default via
@@ -61,7 +61,7 @@ approval.** Ordered so each step is independently reviewable and testable.
   `0001_baseline` (spot-check via `alembic revision --autogenerate` producing an empty
   diff — draft-only, never committed).
 
-## Step 4 — Registry services (projects / repositories / branches)
+## Step 4 — Registry services (projects / repositories / branches) (implemented)
 
 - Create/list/get/update services for the three registry entities; `canonical_key`
   normalization + secret-free URL validation (ADR-004); `local_path` validated against
