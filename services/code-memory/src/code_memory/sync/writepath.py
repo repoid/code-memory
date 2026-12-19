@@ -32,6 +32,7 @@ class VectorRecord:
 
 @dataclass(frozen=True)
 class SyncFailure:
+    collection: str
     record_id: uuid.UUID
     stage: str
     error_type: str
@@ -56,7 +57,7 @@ class QdrantSyncService:
         self._client = client
         self._embeddings = embeddings
         self._failures: list[SyncFailure] = []
-        self._failed_records: dict[uuid.UUID, VectorRecord] = {}
+        self._failed_records: dict[tuple[str, uuid.UUID], VectorRecord] = {}
 
     @property
     def failures(self) -> tuple[SyncFailure, ...]:
@@ -84,7 +85,7 @@ class QdrantSyncService:
         try:
             result = await self._embeddings.embed([record.text for record in targets])
         except Exception as exc:  # noqa: BLE001
-            failures = self._mark(targets, EMBEDDING_FAILED, exc)
+            failures = self._mark(collection, targets, EMBEDDING_FAILED, exc)
             logger.warning(
                 "Embedding failed for %d record(s) in %s: %s",
                 len(targets),
@@ -97,7 +98,7 @@ class QdrantSyncService:
             len(vector) != result.dimensions for vector in result.vectors
         ):
             mismatch = EmbeddingError("vector count or size mismatch")
-            failures = self._mark(targets, EMBEDDING_FAILED, mismatch)
+            failures = self._mark(collection, targets, EMBEDDING_FAILED, mismatch)
             logger.warning(
                 "Embedding returned mismatched vectors for %d record(s) in %s",
                 len(targets),
@@ -122,7 +123,7 @@ class QdrantSyncService:
         try:
             await self._client.upsert(collection_name=collection, points=points)
         except Exception as exc:  # noqa: BLE001
-            failures = self._mark(targets, UPSERT_FAILED, exc)
+            failures = self._mark(collection, targets, UPSERT_FAILED, exc)
             logger.warning(
                 "Qdrant upsert failed for %d record(s) in %s: %s",
                 len(targets),
@@ -131,18 +132,25 @@ class QdrantSyncService:
             )
             return SyncSummary(synced=0, skipped=skipped, failed=len(targets), failures=failures)
 
-        self._clear([record.id for record in targets])
+        self._clear(collection, [record.id for record in targets])
         return SyncSummary(synced=len(targets), skipped=skipped, failed=0)
 
     async def retry_failed(self, collection: str) -> SyncSummary:
-        """Re-sync all records marked by previous failures."""
-        if not self._failed_records:
+        """Re-sync the records whose failures belong to the given collection.
+
+        Records that succeed are cleared from failure tracking by the
+        write-path success path; records that fail again are re-marked with
+        their latest failure information. Failures of other collections are
+        untouched.
+        """
+        records = [
+            record
+            for (failed_collection, _record_id), record in self._failed_records.items()
+            if failed_collection == collection
+        ]
+        if not records:
             return SyncSummary(synced=0, skipped=0, failed=0)
-        records = list(self._failed_records.values())
-        summary = await self.sync_records(collection, records)
-        self._failures.clear()
-        self._failed_records.clear()
-        return summary
+        return await self.sync_records(collection, records)
 
     async def _existing_ids(
         self, collection: str, records: Sequence[VectorRecord]
@@ -164,16 +172,31 @@ class QdrantSyncService:
         return {uuid.UUID(str(point.id)) for point in found[0]}
 
     def _mark(
-        self, records: Sequence[VectorRecord], stage: str, exc: BaseException
+        self, collection: str, records: Sequence[VectorRecord], stage: str, exc: BaseException
     ) -> tuple[SyncFailure, ...]:
-        failures = tuple(SyncFailure(record.id, stage, type(exc).__name__) for record in records)
-        self._failures.extend(failures)
+        failures = tuple(
+            SyncFailure(collection, record.id, stage, type(exc).__name__) for record in records
+        )
+        for failure in failures:
+            self._replace_failure(failure)
         for record in records:
-            self._failed_records[record.id] = record
+            self._failed_records[(collection, record.id)] = record
         return failures
 
-    def _clear(self, ids: Sequence[uuid.UUID]) -> None:
+    def _replace_failure(self, failure: SyncFailure) -> None:
+        self._failures = [
+            existing
+            for existing in self._failures
+            if (existing.collection, existing.record_id) != (failure.collection, failure.record_id)
+        ]
+        self._failures.append(failure)
+
+    def _clear(self, collection: str, ids: Sequence[uuid.UUID]) -> None:
         id_set = set(ids)
-        self._failures = [failure for failure in self._failures if failure.record_id not in id_set]
+        self._failures = [
+            failure
+            for failure in self._failures
+            if not (failure.collection == collection and failure.record_id in id_set)
+        ]
         for record_id in id_set:
-            self._failed_records.pop(record_id, None)
+            self._failed_records.pop((collection, record_id), None)

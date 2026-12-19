@@ -190,6 +190,85 @@ async def test_retry_failed_resyncs_marked_records() -> None:
     assert provider.embed_calls[-1] == [records[0].text]
 
 
+async def test_retry_failure_keeps_record_tracked_when_retry_fails_again() -> None:
+    client = _mock_client()
+    client.upsert.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    first = await service.sync_records("code_chunks", [record])
+    assert first.failed == 1
+
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 0
+    assert retry.failed == 1
+    assert len(service.failures) == 1
+    assert service.failures[0].record_id == record.id
+    assert service.failures[0].collection == "code_chunks"
+    assert service.failures[0].stage == UPSERT_FAILED
+    assert service.failures[0].error_type == "RuntimeError"
+
+
+async def test_retry_success_clears_that_records_failure_state() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(fail_embed=True)
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    failed = await service.sync_records("code_chunks", [record])
+    assert failed.failed == 1
+    assert len(service.failures) == 1
+
+    provider._fail_embed = False
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert service.failures == ()
+
+    repeated = await service.retry_failed("code_chunks")
+    assert repeated == SyncSummary(synced=0, skipped=0, failed=0)
+
+
+async def test_retry_failed_only_retries_requested_collection() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(fail_embed=True)
+    service = QdrantSyncService(client, provider)
+    record_a = _record()
+    record_b = _record()
+
+    await service.sync_records("code_chunks", [record_a])
+    await service.sync_records("agent_memories", [record_b])
+    assert len(service.failures) == 2
+
+    provider._fail_embed = False
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert client.upsert.await_args.kwargs["collection_name"] == "code_chunks"
+    assert [failure.record_id for failure in service.failures] == [record_b.id]
+    assert service.failures[0].collection == "agent_memories"
+
+
+async def test_mixed_success_and_failure_batches_retain_remaining_failures() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(fail_embed=True)
+    service = QdrantSyncService(client, provider)
+    failed_record, ok_record = _record(), _record()
+
+    failed = await service.sync_records("code_chunks", [failed_record])
+    assert failed.failed == 1
+
+    provider._fail_embed = False
+    ok = await service.sync_records("code_chunks", [ok_record])
+    assert ok.synced == 1
+    assert ok.failed == 0
+
+    assert [failure.record_id for failure in service.failures] == [failed_record.id]
+    assert service.failures[0].collection == "code_chunks"
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation skeleton
 # ---------------------------------------------------------------------------
@@ -235,7 +314,7 @@ async def test_reconciler_deletes_orphans_and_backfills_missing() -> None:
     ]
 
 
-async def test_reconciler_deletes_points_with_stale_content_hash() -> None:
+async def test_reconciler_deletes_stale_point_and_backfills_in_same_run() -> None:
     client = AsyncMock()
     sync_service = AsyncMock()
     record = _record()
@@ -243,12 +322,98 @@ async def test_reconciler_deletes_points_with_stale_content_hash() -> None:
         [_point(record.id, "f" * 64)],
         None,
     )
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
     reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
 
     summary = await reconciler.run("code_chunks")
 
+    assert summary.scanned == 1
     assert summary.orphans_deleted == 1
+    assert summary.backfilled == 1
+    assert summary.failed == 0
+    selector = client.delete.await_args.kwargs["points_selector"]
+    assert isinstance(selector, qm.PointIdsList)
+    assert selector.points == [str(record.id)]
+    sync_service.sync_records.assert_awaited_once()
+    assert sync_service.sync_records.await_args.args[0] == "code_chunks"
+    assert [backfilled.id for backfilled in sync_service.sync_records.await_args.args[1]] == [
+        record.id
+    ]
+
+
+async def test_reconciler_orphan_point_is_deleted_without_backfill() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    kept_record = _record()
+    orphan_id = uuid.uuid7()
+    client.scroll.return_value = (
+        [
+            _point(kept_record.id, str(kept_record.payload["content_hash"])),
+            _point(orphan_id, None),
+        ],
+        None,
+    )
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([kept_record]))
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.orphans_deleted == 1
+    assert summary.backfilled == 0
+    selector = client.delete.await_args.kwargs["points_selector"]
+    assert isinstance(selector, qm.PointIdsList)
+    assert selector.points == [str(orphan_id)]
     sync_service.sync_records.assert_not_awaited()
+
+
+async def test_reconciler_after_successful_repair_reports_no_drift() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    record = _record()
+    client.scroll.side_effect = [
+        ([_point(record.id, "f" * 64)], None),
+        ([_point(record.id, str(record.payload["content_hash"]))], None),
+    ]
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
+
+    first = await reconciler.run("code_chunks")
+    assert first.orphans_deleted == 1
+    assert first.backfilled == 1
+
+    second = await reconciler.run("code_chunks")
+
+    assert second == ReconcileSummary(
+        collection="code_chunks", scanned=1, orphans_deleted=0, backfilled=0, failed=0
+    )
+    assert client.delete.await_count == 1
+    assert sync_service.sync_records.await_count == 1
+
+
+async def test_reconciler_handles_multiple_scroll_pages() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    first_record, stale_record = _record(), _record()
+    client.scroll.side_effect = [
+        (
+            [_point(first_record.id, str(first_record.payload["content_hash"]))],
+            256,
+        ),
+        ([_point(stale_record.id, "f" * 64)], None),
+    ]
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
+    reconciler = QdrantReconciler(
+        client, sync_service, lambda: _async_return([first_record, stale_record])
+    )
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.scanned == 2
+    assert summary.orphans_deleted == 1
+    assert summary.backfilled == 1
+    assert client.scroll.await_count == 2
+    assert client.scroll.await_args_list[1].kwargs["offset"] == 256
+    backfilled = sync_service.sync_records.await_args.args[1]
+    assert [record.id for record in backfilled] == [stale_record.id]
 
 
 async def test_reconciler_without_drift_is_noop() -> None:

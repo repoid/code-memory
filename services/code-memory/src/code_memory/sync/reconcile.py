@@ -48,23 +48,27 @@ class QdrantReconciler:
         by_id = {str(record.id): record for record in records}
         points = await self._scroll_points(collection)
         points_by_id = {str(point.id): point for point in points}
-        point_ids = set(points_by_id)
 
-        orphans = [
+        deleted = [
             point_id
-            for point_id in point_ids
-            if self._is_orphan(points_by_id[point_id], by_id.get(point_id))
+            for point_id, point in points_by_id.items()
+            if self._is_orphan(point, by_id.get(point_id))
         ]
-        if orphans:
+        if deleted:
             await self._client.delete(
                 collection_name=collection,
-                points_selector=qm.PointIdsList(points=orphans),
+                points_selector=qm.PointIdsList(points=deleted),
             )
             logger.info(
-                "Reconciliation deleted %d orphan point(s) from %s", len(orphans), collection
+                "Reconciliation deleted %d orphan/stale point(s) from %s", len(deleted), collection
             )
 
-        missing = [record for point_id, record in by_id.items() if point_id not in point_ids]
+        deleted_ids = set(deleted)
+        missing = [
+            record
+            for point_id, record in by_id.items()
+            if point_id not in points_by_id or point_id in deleted_ids
+        ]
         summary: SyncSummary = SyncSummary(synced=0, skipped=0, failed=0)
         if missing:
             summary = await self._sync.sync_records(collection, missing)
@@ -78,7 +82,7 @@ class QdrantReconciler:
         return ReconcileSummary(
             collection=collection,
             scanned=len(points),
-            orphans_deleted=len(orphans),
+            orphans_deleted=len(deleted),
             backfilled=summary.synced,
             failed=summary.failed,
         )
