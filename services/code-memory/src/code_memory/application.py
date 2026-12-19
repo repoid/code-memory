@@ -7,6 +7,7 @@ from code_memory.config import Settings
 from code_memory.database import PostgresDatabase, QdrantDatabase, RedisDatabase
 from code_memory.embeddings import UnslothEmbeddingProvider
 from code_memory.health import HealthChecker
+from code_memory.sync import ensure_collections
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +60,40 @@ class Application:
             await self._shutdown_quietly()
             raise
 
+        await self._bootstrap_collections()
+
         self._started = True
         logger.info("Application started; all dependencies verified")
+
+    async def _bootstrap_collections(self) -> None:
+        """Create configured Qdrant collections if missing (OQ-8 default).
+
+        Failure is non-fatal: PostgreSQL stays authoritative and the health
+        check reports missing collections until the next startup or a
+        reconciliation run.
+        """
+        if self.qdrant is None:
+            return
+        settings = self.settings
+        try:
+            created = await ensure_collections(
+                self.qdrant.client,
+                (
+                    settings.qdrant_code_collection,
+                    settings.qdrant_memory_collection,
+                    settings.qdrant_docs_collection,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Qdrant collection bootstrap failed (%s); vector index may be degraded",
+                type(exc).__name__,
+            )
+            return
+        logger.info(
+            "Qdrant collection bootstrap complete; newly created: %s",
+            ", ".join(name for name, was_created in created.items() if was_created) or "none",
+        )
 
     async def _check_dependency(self, name: str, client: Any, budget: float) -> None:
         timeout = min(DEPENDENCY_CHECK_TIMEOUT_SECONDS, budget)

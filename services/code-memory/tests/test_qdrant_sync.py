@@ -1,0 +1,279 @@
+"""Unit tests for the Qdrant write path and reconciliation skeleton.
+
+Uses a mocked Qdrant client and a fake embedding provider; no live services.
+"""
+
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from qdrant_client.http import models as qm
+
+from code_memory.embeddings import EmbeddingError, EmbeddingProvider, EmbeddingResult
+from code_memory.sync.reconcile import QdrantReconciler, ReconcileSummary
+from code_memory.sync.writepath import (
+    EMBEDDING_FAILED,
+    UPSERT_FAILED,
+    QdrantSyncService,
+    SyncSummary,
+    VectorRecord,
+)
+
+DIMENSIONS = 4
+
+
+class FakeEmbeddingProvider(EmbeddingProvider):
+    def __init__(
+        self,
+        *,
+        fail_embed: bool = False,
+        vector_count: int | None = None,
+    ) -> None:
+        self._fail_embed = fail_embed
+        self._vector_count = vector_count
+        self.embed_calls: list[list[str]] = []
+
+    @property
+    def model(self) -> str:
+        return "fake-model"
+
+    @property
+    def dimensions(self) -> int:
+        return DIMENSIONS
+
+    async def embed(self, texts: list[str]) -> EmbeddingResult:
+        self.embed_calls.append(list(texts))
+        if self._fail_embed:
+            raise EmbeddingError("embed failed")
+        count = len(texts) if self._vector_count is None else self._vector_count
+        return EmbeddingResult(
+            vectors=[[0.1] * DIMENSIONS for _ in range(count)],
+            model=self.model,
+            dimensions=DIMENSIONS,
+        )
+
+    async def check(self) -> dict[str, object]:
+        return {}
+
+    async def close(self) -> None:
+        pass
+
+
+def _record(file_path: str = "src/app.py") -> VectorRecord:
+    return VectorRecord(
+        id=uuid.uuid7(),
+        text=f"def main():\n    return 0\n# {file_path}\n",
+        payload={
+            "project_id": str(uuid.uuid7()),
+            "repository_id": str(uuid.uuid7()),
+            "branch_id": str(uuid.uuid7()),
+            "commit_sha": "a" * 40,
+            "content_hash": uuid.uuid4().hex + uuid.uuid4().hex,
+        },
+    )
+
+
+def _mock_client() -> AsyncMock:
+    client = AsyncMock()
+    client.upsert.return_value = SimpleNamespace(status="completed")
+    return client
+
+
+async def test_sync_records_upserts_uuid_points_with_scope_payload() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    records = [_record(), _record()]
+
+    summary = await service.sync_records("code_chunks", records)
+
+    assert summary.synced == 2
+    assert summary.failed == 0
+    client.upsert.assert_awaited_once()
+    points = client.upsert.await_args.kwargs["points"]
+    assert [point.id for point in points] == [str(record.id) for record in records]
+    for point, record in zip(points, records, strict=True):
+        assert point.payload["id"] == str(record.id)
+        assert point.payload["repository_id"] == record.payload["repository_id"]
+        assert point.payload["content_hash"] == record.payload["content_hash"]
+        assert point.payload["embedding_model"] == "fake-model"
+        assert point.payload["embedding_dimensions"] == DIMENSIONS
+
+
+async def test_sync_records_empty_batch_is_noop() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+
+    summary = await service.sync_records("code_chunks", [])
+
+    assert summary == SyncSummary(synced=0, skipped=0, failed=0)
+    assert provider.embed_calls == []
+    client.upsert.assert_not_awaited()
+
+
+async def test_embedding_failure_marks_all_records() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(fail_embed=True)
+    service = QdrantSyncService(client, provider)
+    records = [_record(), _record()]
+
+    summary = await service.sync_records("code_chunks", records)
+
+    assert summary.synced == 0
+    assert summary.failed == 2
+    assert [failure.stage for failure in summary.failures] == [EMBEDDING_FAILED] * 2
+    assert {failure.record_id for failure in summary.failures} == {record.id for record in records}
+    assert service.failures == summary.failures
+    client.upsert.assert_not_awaited()
+
+
+async def test_upsert_failure_marks_all_records() -> None:
+    client = _mock_client()
+    client.upsert.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    records = [_record()]
+
+    summary = await service.sync_records("code_chunks", records)
+
+    assert summary.failed == 1
+    assert summary.failures[0].stage == UPSERT_FAILED
+    assert summary.failures[0].error_type == "RuntimeError"
+
+
+async def test_vector_count_mismatch_marks_embedding_failed() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(vector_count=1)
+    service = QdrantSyncService(client, provider)
+
+    summary = await service.sync_records("code_chunks", [_record(), _record()])
+
+    assert summary.failed == 2
+    assert summary.failures[0].stage == EMBEDDING_FAILED
+    client.upsert.assert_not_awaited()
+
+
+async def test_skip_existing_only_syncs_missing_records() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    existing, missing = _record(), _record()
+    client.count.return_value = SimpleNamespace(count=1)
+    client.scroll.return_value = ([SimpleNamespace(id=str(existing.id))], None)
+
+    summary = await service.sync_records("code_chunks", [existing, missing], skip_existing=True)
+
+    assert summary.synced == 1
+    assert summary.skipped == 1
+    assert provider.embed_calls == [[missing.text]]
+    points = client.upsert.await_args.kwargs["points"]
+    assert [point.id for point in points] == [str(missing.id)]
+
+
+async def test_retry_failed_resyncs_marked_records() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider(fail_embed=True)
+    service = QdrantSyncService(client, provider)
+    records = [_record()]
+
+    first = await service.sync_records("code_chunks", records)
+    assert first.failed == 1
+
+    provider._fail_embed = False
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert retry.failed == 0
+    assert service.failures == ()
+    assert provider.embed_calls[-1] == [records[0].text]
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation skeleton
+# ---------------------------------------------------------------------------
+
+
+def _point(point_id: uuid.UUID, content_hash: str | None) -> SimpleNamespace:
+    payload: dict[str, object] = {}
+    if content_hash is not None:
+        payload["content_hash"] = content_hash
+    return SimpleNamespace(id=str(point_id), payload=payload)
+
+
+async def test_reconciler_deletes_orphans_and_backfills_missing() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    synced_record = _record()
+    missing_record = _record()
+    orphan_id = uuid.uuid7()
+    client.scroll.return_value = (
+        [
+            _point(synced_record.id, str(synced_record.payload["content_hash"])),
+            _point(orphan_id, None),
+        ],
+        None,
+    )
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
+    reconciler = QdrantReconciler(
+        client, sync_service, lambda: _async_return([synced_record, missing_record])
+    )
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.scanned == 2
+    assert summary.orphans_deleted == 1
+    assert summary.backfilled == 1
+    client.delete.assert_awaited_once()
+    selector = client.delete.await_args.kwargs["points_selector"]
+    assert isinstance(selector, qm.PointIdsList)
+    assert selector.points == [str(orphan_id)]
+    sync_service.sync_records.assert_awaited_once()
+    assert [record.id for record in sync_service.sync_records.await_args.args[1]] == [
+        missing_record.id
+    ]
+
+
+async def test_reconciler_deletes_points_with_stale_content_hash() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    record = _record()
+    client.scroll.return_value = (
+        [_point(record.id, "f" * 64)],
+        None,
+    )
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.orphans_deleted == 1
+    sync_service.sync_records.assert_not_awaited()
+
+
+async def test_reconciler_without_drift_is_noop() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    record = _record()
+    client.scroll.return_value = (
+        [_point(record.id, str(record.payload["content_hash"]))],
+        None,
+    )
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary == ReconcileSummary(
+        collection="code_chunks", scanned=1, orphans_deleted=0, backfilled=0, failed=0
+    )
+    client.delete.assert_not_awaited()
+    sync_service.sync_records.assert_not_awaited()
+
+
+async def _async_return(items: list[VectorRecord]) -> list[VectorRecord]:
+    return items
+
+
+@pytest.mark.parametrize("stage", [EMBEDDING_FAILED, UPSERT_FAILED])
+async def test_failure_stage_constants_are_stable(stage: str) -> None:
+    assert stage in ("embedding_failed", "upsert_failed")

@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     indexing_batch_size: int = Field(default=8, ge=1, le=256)
     indexing_workers: int = Field(default=1, ge=1, le=64)
 
+    reconcile_interval_seconds: int = Field(default=0, ge=0)
+
     @field_validator("database_url")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
