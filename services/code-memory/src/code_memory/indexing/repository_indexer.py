@@ -371,11 +371,19 @@ class RepositoryIndexer:
         branch_name: str,
         commit_sha: str,
     ) -> RepositoryBranch:
+        """Resolve the branch row for this checkout, keeping its head commit current.
+
+        An existing branch keeps its ID, name and default flag; only its recorded
+        head commit advances to the checkout's current HEAD, so re-indexing never
+        duplicates or renames the branch and historical runs stay untouched.
+        """
         branches = BranchRegistryService(self._engine)
         existing = await branches.list_branches(project_id, repository_id)
         for branch in existing:
             if branch.branch_name == branch_name:
-                return branch
+                return await branches.update_head_commit(
+                    project_id, repository_id, branch.id, head_commit_sha=commit_sha
+                )
         return await branches.create_branch(
             project_id,
             repository_id,

@@ -34,6 +34,37 @@ docker compose exec code-memory uv run --frozen --no-sync alembic upgrade head
 docker compose exec code-memory uv run --frozen --no-sync alembic current
 ```
 
+## Demo prerequisites
+
+`compose.yaml` runs five services:
+
+- `code-memory` — the MCP service, published on `127.0.0.1:8000`; depends on
+  healthy `postgres` and `redis`, started `qdrant` and `unsloth`.
+- `postgres` — authoritative store; `pg_isready` healthcheck gates the service.
+- `qdrant` — vector index, published on `127.0.0.1:6333`; no compose
+  healthcheck, so readiness is verified by the service's own check.
+- `redis` — `redis-cli ping` healthcheck.
+- `unsloth` — embedding server, published on `127.0.0.1:9000`
+  (OpenAI-compatible `/v1`) and `127.0.0.1:9999` (JupyterLab); no compose
+  healthcheck.
+
+Required `.env` keys (names only): `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+`POSTGRES_DB`, `QDRANT_API_KEY`, `UNSLOTH_API_KEY`, `EMBEDDING_MODEL`,
+`REDIS_MAX_MEMORY`, `JUPYTER_PASSWORD`, `WORKSPACE_ROOT` (host directory
+mounted read-only at `/repos`; `setup.sh` writes it as `${HOME}/.workspace`).
+`compose.gpu.yaml` is a two-line override adding `gpus: all` to `unsloth`.
+
+The container starts with `uv run --frozen --no-sync python -m code_memory.main`
+(Dockerfile CMD), binding Streamable HTTP MCP on `0.0.0.0:8000` via `MCP_HOST` /
+`MCP_PORT`; `docker compose up -d --build` is the normal start command.
+
+`/health/ready` reports `ok` only when postgres, redis, qdrant and the
+embedding endpoint all answer and the pinned schema revision matches. The
+embedding check only calls the model-list endpoint: it reports
+`models_available` and `model_count` without loading or running the model, so
+a ready report can show `status: ok` with `models_available: false`. Confirm
+the model actually embeds with the `embedding_diagnostic` tool before indexing.
+
 ## MCP client connection
 
 Streamable HTTP transport at `http://localhost:8000/mcp`. Example client
@@ -48,6 +79,33 @@ configuration:
   }
 }
 ```
+
+### Kilo Code
+
+Kilo Code (VS Code extension, tested with 7.10.0) connects to remote MCP
+servers under the top-level `mcp` key of `~/.config/kilo/kilo.jsonc` (global)
+or the project's `.kilo/kilo.jsonc`, trying Streamable HTTP first and falling
+back to SSE. The service serves Streamable HTTP at `http://127.0.0.1:8000/mcp`
+(verified with an `initialize` handshake: protocol `2025-03-26`, server
+`Code Memory`), so the transport is compatible. Exact configuration:
+
+```json
+{
+  "mcp": {
+    "code-memory": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+No Kilo config currently contains this entry (the global
+`~/.config/kilo/kilo.jsonc` has no `mcp` key and the project has no Kilo
+config), so the end-to-end Kilo-to-service connection is unverified: the
+remaining step is to add the entry, reload Kilo, and confirm the server appears
+in Settings → Agent Behaviour → MCP Servers with `stack_info` succeeding from a
+session.
 
 ## Workflow
 
@@ -104,6 +162,29 @@ Registry and indexing (project-scoped): `project_create`, `project_list`,
 `project_get`, `repository_register`, `repository_list`, `repository_get`,
 `repository_index`, `code_search`.
 
+## Demo checklist
+
+1. Start the stack: `docker compose up -d --build`; `docker compose ps` shows
+   `code-memory`, `code-memory-postgres` and `code-memory-redis` healthy and
+   `code-memory-qdrant` / `code-memory-unsloth` up.
+2. `curl http://127.0.0.1:8000/health/ready` → `status: ok` with
+   `schema: compatible`; call `embedding_diagnostic` through the MCP client to
+   prove the embedding model loads (health alone does not).
+3. Add the Kilo `mcp` entry above to `~/.config/kilo/kilo.jsonc` (or the
+   project `.kilo/kilo.jsonc`) and reload Kilo; confirm the `code-memory`
+   server connects and its tools are listed.
+4. In a Kilo session: `project_create` (or reuse one from `project_list`),
+   `repository_register` with a `local_path` under `/repos`, then
+   `repository_index`; verify `run_status: succeeded`, the recorded `branch`
+   and `commit_sha`.
+5. `code_search` with a natural-language query scoped to the project; confirm
+   every hit carries `file_path`, `start_line`/`end_line`, `language`,
+   `commit_sha` and a snippet.
+6. Ask Kilo a development question about the indexed code and verify the
+   answer cites the retrieved paths and line ranges instead of guessing.
+7. Isolation: `code_search` the same query under a second project returns no
+   chunks from the first project's repository.
+
 ## Errors
 
 Every tool returns a structured result. Failures use a flat envelope with a
@@ -146,7 +227,9 @@ include `tool_input_error`, `application_not_ready_error`,
   retried by calling `repository_index` again.
 - Re-indexing is additive: a new run creates new chunk rows and new Qdrant
   points for the same branch, while rows and points from earlier runs remain
-  as historical snapshots (no automatic archival or pruning). Until older
-  points are removed, `code_search` can return chunks from a previous run of
-  the same branch alongside the current ones; the newest run is not filtered
+  as historical snapshots (no automatic archival or pruning). The branch row's
+  recorded head commit advances to the newest indexed commit; branch ID, name
+  and default flag are preserved and no duplicate branch row is created. Until
+  older points are removed, `code_search` can return chunks from a previous run
+  of the same branch alongside the current ones; the newest run is not filtered
   in, and old rows are retained for auditability.

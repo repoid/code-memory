@@ -54,6 +54,23 @@ class BranchRegistryService:
         except IntegrityError:
             return await self._resolve_branch_conflict(repository_id, branch_name, is_default)
 
+    async def update_head_commit(
+        self,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        branch_id: uuid.UUID,
+        *,
+        head_commit_sha: str,
+    ) -> RepositoryBranch:
+        if not isinstance(head_commit_sha, str) or not _SHA_RE.match(head_commit_sha):
+            raise InvalidRegistryInputError("head_commit_sha must be a 40-character hex digest")
+        async with self._sessions.begin() as session:
+            branch = await self._require_branch(session, project_id, repository_id, branch_id)
+            if branch.head_commit_sha != head_commit_sha:
+                branch.head_commit_sha = head_commit_sha
+                branch.updated_at = func.now()
+            return branch
+
     async def set_default_branch(
         self,
         project_id: uuid.UUID,

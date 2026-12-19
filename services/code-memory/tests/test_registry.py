@@ -516,3 +516,40 @@ async def test_branch_cross_project_access_rejected(
         await branch_service.get_branch(other.id, repository.id, branch.id)
     with pytest.raises(RepositoryNotFoundError):
         await branch_service.list_branches(other.id, repository.id)
+
+
+async def test_branch_update_head_commit_ownership_and_validation(
+    project_service: ProjectRegistryService,
+    repo_service: RepositoryRegistryService,
+    branch_service: BranchRegistryService,
+) -> None:
+    owner = await _create_project(project_service, "owner-project")
+    other = await _create_project(project_service, "other-project")
+    repository = await repo_service.register_repository(owner.id, URL_MAIN)
+    branch = await branch_service.create_branch(
+        owner.id, repository.id, branch_name="main", head_commit_sha=SHA_A
+    )
+
+    with pytest.raises(BranchNotFoundError):
+        await branch_service.update_head_commit(
+            other.id, repository.id, branch.id, head_commit_sha=SHA_B
+        )
+    with pytest.raises(BranchNotFoundError):
+        await branch_service.update_head_commit(
+            owner.id, repository.id, uuid.uuid4(), head_commit_sha=SHA_B
+        )
+    with pytest.raises(InvalidRegistryInputError):
+        await branch_service.update_head_commit(
+            owner.id, repository.id, branch.id, head_commit_sha="not-a-sha"
+        )
+
+    updated = await branch_service.update_head_commit(
+        owner.id, repository.id, branch.id, head_commit_sha=SHA_B
+    )
+    assert updated.id == branch.id
+    assert updated.head_commit_sha == SHA_B
+
+    unchanged = await branch_service.update_head_commit(
+        owner.id, repository.id, branch.id, head_commit_sha=SHA_B
+    )
+    assert unchanged.head_commit_sha == SHA_B

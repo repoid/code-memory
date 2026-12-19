@@ -526,3 +526,85 @@ async def test_detached_head_with_explicit_branch_is_structured(
         await _indexer(db_engine, FakeSync(), str(tmp_path)).index(
             project.id, repository.id, branch="main"
         )
+
+
+# ---------------------------------------------------------------------------
+# Branch head provenance across re-indexing
+# ---------------------------------------------------------------------------
+
+
+async def test_reindex_updates_branch_head_without_duplicate(
+    db_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    first_head = await _make_repo(checkout, {"src/app.py": "x = 1\n"})
+    project, repository = await _register_with_local_path(db_engine, checkout)
+
+    first = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+    assert first.run_status == "succeeded"
+    assert first.commit_sha == first_head
+
+    async with _sessions(db_engine)() as session:
+        branch = (await session.execute(select(RepositoryBranch))).scalar_one()
+    assert branch.branch_name == "main"
+    assert branch.is_default is True
+    assert branch.head_commit_sha == first_head
+    branch_id = branch.id
+
+    (checkout / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    await _git_async(checkout, "add", "-A")
+    await _git_async(checkout, "commit", "-q", "-m", "second")
+    second_head = await _git_async(checkout, "rev-parse", "HEAD")
+
+    second = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+    assert second.run_status == "succeeded"
+    assert second.commit_sha == second_head
+
+    async with _sessions(db_engine)() as session:
+        branches = list((await session.execute(select(RepositoryBranch))).scalars())
+        runs = {str(run.id): run for run in (await session.execute(select(IndexingRun))).scalars()}
+        chunks = list((await session.execute(select(CodeChunk))).scalars())
+
+    assert len(branches) == 1
+    assert branches[0].id == branch_id
+    assert branches[0].branch_name == "main"
+    assert branches[0].is_default is True
+    assert branches[0].head_commit_sha == second_head
+
+    assert len(runs) == 2
+    assert runs[first.run_id].commit_sha == first_head
+    assert runs[second.run_id].commit_sha == second_head
+
+    first_chunks = [chunk for chunk in chunks if chunk.commit_sha == first_head]
+    second_chunks = [chunk for chunk in chunks if chunk.commit_sha == second_head]
+    assert len(first_chunks) == 1
+    assert first_chunks[0].branch_id == branch_id
+    assert len(second_chunks) == 1
+    assert second_chunks[0].branch_id == branch_id
+
+
+async def test_reindex_same_head_leaves_branch_unchanged(
+    db_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    head = await _make_repo(checkout, {"src/app.py": "x = 1\n"})
+    project, repository = await _register_with_local_path(db_engine, checkout)
+
+    first = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+    assert first.run_status == "succeeded"
+
+    async with _sessions(db_engine)() as session:
+        branch = (await session.execute(select(RepositoryBranch))).scalar_one()
+    original_updated_at = branch.updated_at
+
+    second = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+    assert second.run_status == "succeeded"
+
+    async with _sessions(db_engine)() as session:
+        branches = list((await session.execute(select(RepositoryBranch))).scalars())
+
+    assert len(branches) == 1
+    assert branches[0].head_commit_sha == head
+    assert branches[0].updated_at == original_updated_at
