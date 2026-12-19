@@ -47,6 +47,12 @@ services:
 
       WORKSPACE_ROOT: /repos
 
+      # The service runs as uid 10001 while mounted host checkouts keep the
+      # host user's uid; git's dubious-ownership guard must not block indexing.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: "*"
+
       INDEXING_BATCH_SIZE: 8
       INDEXING_WORKERS: 1
 

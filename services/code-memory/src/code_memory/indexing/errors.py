@@ -5,6 +5,38 @@ class IndexingError(Exception):
     another project (data-model.md §2 project-context boundary).
     """
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class LocalPathUnavailableError(IndexingError):
+    """The repository has no usable local checkout, or it is not readable.
+
+    Identifies the failure category only: the stored path is echoed, never the
+    contents of the directory or any driver error.
+    """
+
+    def __init__(self, reason: str, local_path: str | None = None) -> None:
+        detail = f" ({local_path})" if local_path else ""
+        super().__init__(f"repository local checkout unavailable: {reason}{detail}")
+        self.reason = reason
+
+
+class GitRepositoryError(IndexingError):
+    """Git metadata could not be resolved for the checkout."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"git metadata unavailable: {reason}")
+        self.reason = reason
+
+
+class UnsupportedBranchError(IndexingError):
+    """The checkout cannot provide the requested branch."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"branch not indexable: {reason}")
+        self.reason = reason
+
 
 class InvalidRunInputError(IndexingError):
     """An indexing-run input violates a field-level limit or format."""

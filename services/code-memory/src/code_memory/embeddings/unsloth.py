@@ -7,7 +7,7 @@ from code_memory.embeddings.base import EmbeddingProvider, EmbeddingResult
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 300.0
 
 
 class EmbeddingError(RuntimeError):

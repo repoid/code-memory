@@ -1,20 +1,117 @@
 import logging
+import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastmcp import FastMCP
+from qdrant_client import AsyncQdrantClient
+from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from code_memory.application import Application
 from code_memory.config import Settings
-from code_memory.embeddings import EmbeddingError
+from code_memory.database.schema import SchemaIncompatibleError
+from code_memory.db_models.registry import Project, Repository
+from code_memory.embeddings import EmbeddingError, EmbeddingProvider
+from code_memory.indexing import IndexingError, RepositoryIndexer
+from code_memory.indexing.chunker import DEFAULT_CHUNK_LINES
+from code_memory.indexing.discovery import DEFAULT_MAX_FILE_BYTES
+from code_memory.indexing.repository_indexer import IndexResult
+from code_memory.registry import (
+    ProjectRegistryService,
+    RegistryError,
+    RepositoryRegistryService,
+)
+from code_memory.retrieval import SearchError, SemanticSearchService
+from code_memory.retrieval.search import DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT
+from code_memory.sync import QdrantSyncService
 
 logger = logging.getLogger(__name__)
 
 DIAGNOSTIC_TEXT = "code memory embedding diagnostic"
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+NOT_READY_MESSAGE = "the service has no started dependency clients to serve this request"
+
+
+class ToolInputError(Exception):
+    """A tool argument is malformed before any service call is attempted."""
+
+
+class ApplicationNotReadyError(Exception):
+    """The service has no started dependency clients to serve a request."""
+
+    def __init__(self, message: str = NOT_READY_MESSAGE) -> None:
+        super().__init__(message)
+
+
+# Errors whose message is already sanitized at their own boundary: registry,
+# indexing, retrieval, schema and embedding errors never carry credentials,
+# connection strings or raw driver exceptions. The two local boundary errors
+# carry only static, credential-free text describing the rejected input or the
+# missing dependency clients.
+_SAFE_ERRORS: tuple[type[BaseException], ...] = (
+    RegistryError,
+    IndexingError,
+    SearchError,
+    SchemaIncompatibleError,
+    EmbeddingError,
+    ToolInputError,
+    ApplicationNotReadyError,
+)
+
+
+def _error(exc: BaseException) -> dict[str, Any]:
+    """Convert one exception into a structured, secret-free tool response."""
+    if isinstance(exc, _SAFE_ERRORS):
+        return {"status": "error", "error_code": _error_code(exc), "message": str(exc)}
+    logger.warning("Tool failed unexpectedly: %s", type(exc).__name__)
+    return {
+        "status": "error",
+        "error_code": _error_code(exc),
+        "message": "operation failed unexpectedly; see service logs",
+    }
+
+
+def _error_code(exc: BaseException) -> str:
+    declared = getattr(exc, "code", None)
+    if isinstance(declared, str) and declared:
+        return declared
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(exc).__name__).lower()
+
+
+def _parse_uuid(value: str) -> uuid.UUID:
+    """Parse one identifier argument; a malformed id is an input error."""
+    if not isinstance(value, str) or not _UUID_RE.fullmatch(value.strip()):
+        raise ToolInputError("identifier must be a UUID")
+    return uuid.UUID(value.strip())
+
+
+def _project_dict(project: Project) -> dict[str, Any]:
+    return {
+        "id": str(project.id),
+        "slug": project.slug,
+        "display_name": project.display_name,
+        "description": project.description,
+    }
+
+
+def _repository_dict(repository: Repository) -> dict[str, Any]:
+    return {
+        "id": str(repository.id),
+        "project_id": str(repository.project_id),
+        "name": repository.name,
+        "canonical_key": repository.canonical_key,
+        "description": repository.description,
+        "local_path": repository.local_path,
+    }
 
 
 def create_app(settings: Settings) -> FastMCP:
@@ -85,6 +182,181 @@ def create_app(settings: Settings) -> FastMCP:
             "vectors_received": len(result.vectors),
             "latency_ms": round((time.monotonic() - started) * 1000, 2),
         }
+
+    def _require_engine() -> AsyncEngine:
+        """Gate every database operation on the verified schema before any SQL."""
+        application.require_schema()
+        postgres = application.postgres
+        if postgres is None or not application.started:
+            raise ApplicationNotReadyError()
+        return postgres.engine
+
+    def _vector_clients() -> tuple[AsyncQdrantClient, EmbeddingProvider]:
+        qdrant = application.qdrant
+        embeddings = application.embeddings
+        if qdrant is None or embeddings is None or not application.started:
+            raise ApplicationNotReadyError()
+        return qdrant.client, embeddings
+
+    @mcp.tool()
+    async def project_create(
+        slug: str,
+        display_name: str,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a project. Its project_id scopes every later operation."""
+        try:
+            engine = _require_engine()
+            project = await ProjectRegistryService(engine).create_project(
+                slug=slug,
+                display_name=display_name,
+                description=description,
+            )
+            return {"status": "ok", "project": _project_dict(project)}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def project_list() -> dict[str, Any]:
+        """List projects with their slugs and identifiers."""
+        try:
+            engine = _require_engine()
+            projects = await ProjectRegistryService(engine).list_projects()
+            return {"status": "ok", "projects": [_project_dict(item) for item in projects]}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def project_get(project_id: str) -> dict[str, Any]:
+        """Return one project inside its own identifier."""
+        try:
+            engine = _require_engine()
+            project = await ProjectRegistryService(engine).get_project(_parse_uuid(project_id))
+            return {"status": "ok", "project": _project_dict(project)}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def repository_register(
+        project_id: str,
+        remote_url: str,
+        name: str | None = None,
+        description: str | None = None,
+        local_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a repository in a project, optionally pointing at a local checkout.
+
+        ``local_path`` must be absolute and inside the service workspace root, which
+        is the path as seen by the service (``/repos`` when the stack runs in Docker).
+        Re-registering the same remote URL in the same project is idempotent.
+        """
+        try:
+            engine = _require_engine()
+            repository = await RepositoryRegistryService(
+                engine, workspace_root=application.settings.workspace_root
+            ).register_repository(
+                _parse_uuid(project_id),
+                remote_url,
+                name=name,
+                description=description,
+                local_path=local_path,
+            )
+            return {"status": "ok", "repository": _repository_dict(repository)}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def repository_list(project_id: str) -> dict[str, Any]:
+        """List the repositories registered in one project."""
+        try:
+            engine = _require_engine()
+            repositories = await RepositoryRegistryService(engine).list_repositories(
+                _parse_uuid(project_id)
+            )
+            return {"status": "ok", "repositories": [_repository_dict(r) for r in repositories]}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def repository_get(project_id: str, repository_id: str) -> dict[str, Any]:
+        """Return one repository inside its project."""
+        try:
+            engine = _require_engine()
+            repository = await RepositoryRegistryService(engine).get_repository(
+                _parse_uuid(project_id), _parse_uuid(repository_id)
+            )
+            return {"status": "ok", "repository": _repository_dict(repository)}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def repository_index(
+        project_id: str,
+        repository_id: str,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        """Index one repository checkout into PostgreSQL and the shared vector index.
+
+        Uses the checkout's current HEAD; ``branch`` overrides the branch name that
+        the run is recorded against. Chunks are committed before their vectors, so a
+        sync failure leaves the run ``failed`` with the committed rows intact for
+        reconciliation. Skipped files and sync failures are reported, never silent.
+        """
+        try:
+            engine = _require_engine()
+            client, embeddings = _vector_clients()
+            settings = application.settings
+            indexer = RepositoryIndexer(
+                engine,
+                sync=QdrantSyncService(client, embeddings),
+                collection=settings.qdrant_code_collection,
+                workspace_root=settings.workspace_root,
+                chunk_lines=DEFAULT_CHUNK_LINES,
+                max_file_bytes=DEFAULT_MAX_FILE_BYTES,
+                batch_size=settings.indexing_batch_size,
+            )
+            result: IndexResult = await indexer.index(
+                _parse_uuid(project_id),
+                _parse_uuid(repository_id),
+                branch=branch,
+            )
+            return {"status": "ok", "index": result.as_dict()}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
+
+    @mcp.tool()
+    async def code_search(
+        project_id: str,
+        query: str,
+        repository_id: str | None = None,
+        branch: str | None = None,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+    ) -> dict[str, Any]:
+        """Semantic search over indexed code, scoped to one project.
+
+        Results are ranked by Qdrant and resolved through PostgreSQL, so a hit always
+        carries its authoritative file path, line range, branch, commit and snippet.
+        Optional ``repository_id`` and ``branch`` narrow the scope.
+        """
+        try:
+            engine = _require_engine()
+            client, embeddings = _vector_clients()
+            service = SemanticSearchService(
+                engine,
+                client=client,
+                embeddings=embeddings,
+                collection=application.settings.qdrant_code_collection,
+            )
+            outcome = await service.search(
+                _parse_uuid(project_id),
+                query,
+                repository_id=_parse_uuid(repository_id) if repository_id else None,
+                branch=branch,
+                limit=min(limit, MAX_SEARCH_LIMIT),
+            )
+            return {"status": "ok", "search": outcome.as_dict()}
+        except Exception as exc:  # noqa: BLE001 - structured, secret-free response
+            return _error(exc)
 
     @mcp.custom_route("/health/live", methods=["GET"])
     async def health_live(request: Request) -> Response:

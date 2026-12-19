@@ -18,6 +18,8 @@ RUN pip install --no-cache-dir uv && \
     uv sync --frozen --no-dev
 
 COPY src/ ./src/
+COPY alembic.ini ./
+COPY alembic/ ./alembic/
 
 RUN useradd --create-home --uid 10001 appuser && \
     mkdir -p /app/logs && \
