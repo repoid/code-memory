@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 EMBEDDING_FAILED = "embedding_failed"
 UPSERT_FAILED = "upsert_failed"
+DELETE_FAILED = "delete_failed"
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,21 @@ class SyncSummary:
     failures: tuple[SyncFailure, ...] = ()
 
 
+@dataclass(frozen=True)
+class DeleteSummary:
+    """Outcome of one mirrored delete (contract §3 delete path).
+
+    ``deleted`` counts ids removed from Qdrant; ``failed`` counts ids whose
+    delete failed. A failed delete is non-fatal — PostgreSQL is authoritative —
+    but it stays visible here and in :attr:`QdrantSyncService.failures` so it is
+    retried by :meth:`QdrantSyncService.retry_failed` instead of disappearing.
+    """
+
+    deleted: int
+    failed: int
+    failures: tuple[SyncFailure, ...] = ()
+
+
 class QdrantSyncService:
     """Upserts VectorRecords into a shared collection, marking failures."""
 
@@ -58,6 +74,7 @@ class QdrantSyncService:
         self._embeddings = embeddings
         self._failures: list[SyncFailure] = []
         self._failed_records: dict[tuple[str, uuid.UUID], VectorRecord] = {}
+        self._pending_deletes: dict[str, list[uuid.UUID]] = {}
 
     @property
     def failures(self) -> tuple[SyncFailure, ...]:
@@ -135,45 +152,63 @@ class QdrantSyncService:
         self._clear(collection, [record.id for record in targets])
         return SyncSummary(synced=len(targets), skipped=skipped, failed=0)
 
-    async def delete_records(self, collection: str, ids: Sequence[uuid.UUID]) -> int:
+    async def delete_records(self, collection: str, ids: Sequence[uuid.UUID]) -> DeleteSummary:
         """Delete points by id, mirroring a PostgreSQL delete (contract §3, §7).
 
-        Returns the number of ids removed. A failed delete is non-fatal: the
-        point lingers and reconciliation removes it, and reads ignore it
-        because the PostgreSQL lookup misses.
+        A failed delete is non-fatal: the point lingers and reads ignore it
+        because the PostgreSQL lookup misses. It is not silent, though — the
+        ids are recorded as pending deletes with a ``DELETE_FAILED`` failure so
+        :meth:`retry_failed` finishes the mirror later.
         """
         if not ids:
-            return 0
+            return DeleteSummary(deleted=0, failed=0)
         points = qm.PointIdsList(points=[str(record_id) for record_id in ids])
         try:
             await self._client.delete(collection_name=collection, points_selector=points)
         except Exception as exc:  # noqa: BLE001
+            failures = self._mark_deletes(collection, list(ids), exc)
             logger.warning(
                 "Qdrant delete failed for %d point(s) in %s: %s",
                 len(ids),
                 collection,
                 type(exc).__name__,
             )
-            return 0
+            return DeleteSummary(deleted=0, failed=len(ids), failures=failures)
         self._clear(collection, list(ids))
-        return len(ids)
+        return DeleteSummary(deleted=len(ids), failed=0)
 
     async def retry_failed(self, collection: str) -> SyncSummary:
-        """Re-sync the records whose failures belong to the given collection.
+        """Re-sync preserved records, then retry pending deletes.
 
         Records that succeed are cleared from failure tracking by the
         write-path success path; records that fail again are re-marked with
-        their latest failure information. Failures of other collections are
-        untouched.
+        their latest failure information. Deletes that succeed are dropped from
+        the pending set; deletes that fail again keep a single updated failure.
+        Failures of other collections are untouched.
         """
         records = [
             record
             for (failed_collection, _record_id), record in self._failed_records.items()
             if failed_collection == collection
         ]
-        if not records:
-            return SyncSummary(synced=0, skipped=0, failed=0)
-        return await self.sync_records(collection, records)
+        summary = (
+            await self.sync_records(collection, records)
+            if records
+            else SyncSummary(synced=0, skipped=0, failed=0)
+        )
+        deletes = await self._retry_deletes(collection)
+        return SyncSummary(
+            synced=summary.synced + deletes.deleted,
+            skipped=summary.skipped,
+            failed=summary.failed + deletes.failed,
+            failures=(*summary.failures, *deletes.failures),
+        )
+
+    async def _retry_deletes(self, collection: str) -> DeleteSummary:
+        pending = self._pending_deletes.get(collection, [])
+        if not pending:
+            return DeleteSummary(deleted=0, failed=0)
+        return await self.delete_records(collection, list(pending))
 
     async def _existing_ids(
         self, collection: str, records: Sequence[VectorRecord]
@@ -214,6 +249,38 @@ class QdrantSyncService:
         ]
         self._failures.append(failure)
 
+    def _mark_deletes(
+        self, collection: str, ids: Sequence[uuid.UUID], exc: BaseException
+    ) -> tuple[SyncFailure, ...]:
+        """Record ids whose mirrored delete failed, keeping one entry per id.
+
+        A repeated failure overwrites the earlier failure for the same id so the
+        diagnostics describe the latest attempt, and the id stays pending so a
+        later retry finishes the mirror.
+        """
+        pending = self._pending_deletes.setdefault(collection, [])
+        seen = set(pending)
+        for record_id in ids:
+            if record_id not in seen:
+                pending.append(record_id)
+        failures = tuple(
+            SyncFailure(collection, record_id, DELETE_FAILED, type(exc).__name__)
+            for record_id in ids
+        )
+        for failure in failures:
+            self._replace_failure(failure)
+        return failures
+
+    def _forget_deletes(self, collection: str, ids: set[uuid.UUID]) -> None:
+        pending = self._pending_deletes.get(collection)
+        if pending is None:
+            return
+        remaining = [record_id for record_id in pending if record_id not in ids]
+        if remaining:
+            self._pending_deletes[collection] = remaining
+        else:
+            del self._pending_deletes[collection]
+
     def _clear(self, collection: str, ids: Sequence[uuid.UUID]) -> None:
         id_set = set(ids)
         self._failures = [
@@ -223,3 +290,4 @@ class QdrantSyncService:
         ]
         for record_id in id_set:
             self._failed_records.pop((collection, record_id), None)
+        self._forget_deletes(collection, id_set)

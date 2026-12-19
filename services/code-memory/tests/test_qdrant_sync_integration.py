@@ -295,7 +295,9 @@ async def test_memory_point_matches_its_postgresql_row_against_live_qdrant(
         assert payload["repository_id"] == str(repository.id)
         assert payload["content_hash"] == hashlib.sha256(memory.content.encode("utf-8")).hexdigest()
 
-        await memories.delete_memory(memory.id)
+        await memories.delete_memory(
+            memory.id, scope="repository", project_id=project.id, repository_id=repository.id
+        )
         remaining, _offset = await qdrant_client.scroll(collection_name=name, limit=10)
         assert remaining == []
     finally:
@@ -334,6 +336,9 @@ async def test_documentation_chunk_points_match_their_postgresql_rows_against_li
                 ChunkInput(ordinal=0, content="First chunk."),
                 ChunkInput(ordinal=1, content="Second."),
             ],
+            scope="repository",
+            project_id=project.id,
+            repository_id=repository.id,
         )
 
         points, _offset = await qdrant_client.scroll(
@@ -351,7 +356,9 @@ async def test_documentation_chunk_points_match_their_postgresql_rows_against_li
         assert payload["repository_id"] == str(repository.id)
         assert payload["content_hash"] == created[0].content_hash
 
-        await sources.delete_source(source.id)
+        await sources.delete_source(
+            source.id, scope="repository", project_id=project.id, repository_id=repository.id
+        )
         remaining, _offset = await qdrant_client.scroll(collection_name=name, limit=10)
         assert remaining == []
     finally:

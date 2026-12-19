@@ -55,8 +55,12 @@ Order of operations for any create/update of an embeddable record:
    bounded-retry conventions of the codebase.
 
 Delete path: delete the PostgreSQL row (or mark for TTL sweep, if OQ-2 chooses soft
-delete), then delete the Qdrant point by id. Point deletion failure is non-fatal and
-picked up by reconciliation.
+delete), then delete the Qdrant point by id. Point deletion failure is non-fatal for the
+PostgreSQL transaction — the row stays deleted — but it is not silent: the point id is
+recorded as a pending delete with a `delete_failed` failure and surfaced through the
+service diagnostics. `retry_failed` re-issues those deletes so the mirror converges
+without waiting for the periodic job (§5). Reads ignore the lingering point because the
+PostgreSQL lookup misses.
 
 ## 4. Read path: filter by scope, resolve through PostgreSQL
 
@@ -103,6 +107,6 @@ A periodic job (frequency proposed in M2; mechanism TBD — open question OQ-6) 
 | PostgreSQL write fails | Nothing else happens; no Qdrant point is created. |
 | Embedding call fails | Row committed, point missing → backfilled by reconciliation; search returns stale-empty for that record only. |
 | Qdrant upsert fails | Same as above. |
-| Qdrant delete fails | Point lingers → removed by reconciliation; reads ignore it (PostgreSQL lookup miss). |
+| Qdrant delete fails | Point lingers → recorded as a pending `delete_failed` failure and retried by `retry_failed`; reconciliation is the backstop. Reads ignore it (PostgreSQL lookup miss). |
 | Service crash mid-write-path | Crash-consistent: PostgreSQL is committed or not; reconciliation repairs the rest on restart. |
 | Duplicate/concurrent indexing runs | Prevented by the partial unique index on active runs (data-model.md §4). |

@@ -5,6 +5,12 @@ identifies the ingested text, and the three partial unique indexes reject the
 same content twice inside one scope (OQ-5 default). Chunks carry the vectors and
 inherit scope through ``source_id`` (see chunks.py).
 
+Every operation except ``create_source`` and ``list_sources`` requires the caller
+to assert the scope the source must sit in, so an operation never silently
+reaches into another project's context. ``source_type`` and ``uri`` must agree:
+``url`` sources carry a uri, ``text`` sources carry none, and ``file`` sources
+may carry either.
+
 Deleting a source cascades its chunks in PostgreSQL; the derived Qdrant points
 are removed here because the cascade is invisible to the vector index.
 """
@@ -25,10 +31,14 @@ from code_memory.documentation.errors import (
     SourceConflictError,
 )
 from code_memory.documentation.hashing import content_hash, is_content_hash
+from code_memory.documentation.ownership import (
+    context_matches,
+    require_source,
+    validate_scope,
+)
 from code_memory.registry.errors import ProjectNotFoundError, RepositoryNotFoundError
 from code_memory.sync import QdrantSyncService
 
-VALID_SCOPES = frozenset({"global", "project", "repository"})
 VALID_SOURCE_TYPES = frozenset({"file", "url", "text"})
 
 MAX_TITLE_LENGTH = 500
@@ -46,6 +56,9 @@ class SourceInput:
     hashed into ``content_hash``, the identity the partial unique indexes use.
     ``content_hash`` may be supplied and must then match the computed digest, so
     a commit SHA (40 hex) can never be mistaken for a content hash (64 hex).
+
+    ``source_type`` and ``uri`` must agree: ``url`` requires a ``uri``, ``text``
+    carries none, and ``file`` may carry either.
     """
 
     scope: str
@@ -65,6 +78,9 @@ class SourceUpdate:
     ``content_hash`` is not mutable: it identifies the ingested content, so
     re-ingesting different content registers a new source. A field left as
     ``None`` keeps its current value, so clearing ``uri`` requires ``clear_uri``.
+
+    The resulting ``source_type``/``uri`` pair must agree, so a source cannot be
+    changed into a ``text`` source while keeping its uri.
     """
 
     title: str | None = None
@@ -98,8 +114,9 @@ class DocumentationSourceService:
         self._collection = collection if collection is not None else ""
 
     async def create_source(self, source: SourceInput) -> DocumentationSource:
-        _validate_scope(source.scope, source.project_id, source.repository_id)
+        validate_scope(source.scope, source.project_id, source.repository_id)
         _validate_source(source)
+        _validate_type_uri(source.source_type, source.uri)
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
             await _require_ownership(session, source.project_id, source.repository_id)
@@ -126,14 +143,15 @@ class DocumentationSourceService:
         self,
         source_id: uuid.UUID,
         *,
-        scope: str | None = None,
+        scope: str,
         project_id: uuid.UUID | None = None,
         repository_id: uuid.UUID | None = None,
     ) -> DocumentationSource:
-        """Fetch one source, optionally constrained to a scope."""
+        """Fetch one source inside the caller's asserted context."""
+        validate_scope(scope, project_id, repository_id)
         async with self._sessions() as session:
             row = await session.get(DocumentationSource, source_id)
-            if row is None or not _row_matches(
+            if row is None or not context_matches(
                 row, scope=scope, project_id=project_id, repository_id=repository_id
             ):
                 raise DocumentationSourceNotFoundError(source_id)
@@ -149,7 +167,7 @@ class DocumentationSourceService:
         offset: int = 0,
     ) -> list[DocumentationSource]:
         """List sources inside one explicit scope, newest first, paginated."""
-        _validate_scope(scope, project_id, repository_id)
+        validate_scope(scope, project_id, repository_id)
         _validate_pagination(limit, offset)
         statement = (
             select(DocumentationSource)
@@ -165,9 +183,21 @@ class DocumentationSourceService:
             return list(result.scalars())
 
     async def update_source(
-        self, source_id: uuid.UUID, update: SourceUpdate
+        self,
+        source_id: uuid.UUID,
+        update: SourceUpdate,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
     ) -> DocumentationSource:
-        """Update supported metadata; ownership and ``content_hash`` never change."""
+        """Update supported metadata; ownership and ``content_hash`` never change.
+
+        The source must sit in the asserted context, and the resulting
+        ``source_type``/``uri`` pair must agree, so a source cannot be turned into
+        a ``text`` source while keeping its uri.
+        """
+        validate_scope(scope, project_id, repository_id)
         if update.title is not None:
             _validate_title(update.title)
         if update.uri is not None:
@@ -176,7 +206,9 @@ class DocumentationSourceService:
             raise InvalidSourceInputError(f"unknown source_type: {update.source_type}")
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
-            row = await _require_source(session, source_id)
+            row = await require_source(
+                session, source_id, scope=scope, project_id=project_id, repository_id=repository_id
+            )
             if update.title is not None:
                 row.title = update.title
             if update.clear_uri:
@@ -185,18 +217,30 @@ class DocumentationSourceService:
                 row.uri = update.uri
             if update.source_type is not None:
                 row.source_type = update.source_type
+            _validate_type_uri(row.source_type, row.uri)
             row.updated_at = now
             return row
 
-    async def delete_source(self, source_id: uuid.UUID) -> list[uuid.UUID]:
+    async def delete_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+    ) -> list[uuid.UUID]:
         """Delete the source; its chunks cascade in PostgreSQL (data-model.md §8).
 
         Returns the ids of the cascaded chunks so their Qdrant points can be
-        removed. A failed point delete is non-fatal: the point lingers and
-        reconciliation removes it (uuid-qdrant-contract.md §7).
+        removed. A failed point delete is non-fatal: the point lingers, the sync
+        service records it, and reconciliation or a retry removes it
+        (uuid-qdrant-contract.md §7).
         """
+        validate_scope(scope, project_id, repository_id)
         async with self._sessions.begin() as session:
-            row = await _require_source(session, source_id)
+            row = await require_source(
+                session, source_id, scope=scope, project_id=project_id, repository_id=repository_id
+            )
             result = await session.execute(
                 select(DocumentationChunk.id).where(DocumentationChunk.source_id == source_id)
             )
@@ -206,37 +250,6 @@ class DocumentationSourceService:
         if sync is not None and self._collection and chunk_ids:
             await sync.delete_records(self._collection, chunk_ids)
         return chunk_ids
-
-
-def _row_matches(
-    row: DocumentationSource,
-    *,
-    scope: str | None,
-    project_id: uuid.UUID | None,
-    repository_id: uuid.UUID | None,
-) -> bool:
-    return (
-        (scope is None or row.scope == scope)
-        and (project_id is None or row.project_id == project_id)
-        and (repository_id is None or row.repository_id == repository_id)
-    )
-
-
-def _validate_scope(
-    scope: str, project_id: uuid.UUID | None, repository_id: uuid.UUID | None
-) -> None:
-    if scope not in VALID_SCOPES:
-        raise InvalidSourceInputError(f"unknown scope: {scope}")
-    if scope == "global":
-        if project_id is not None or repository_id is not None:
-            raise InvalidSourceInputError("global scope carries no ownership columns")
-    elif scope == "project":
-        if project_id is None:
-            raise InvalidSourceInputError("project scope requires project_id")
-        if repository_id is not None:
-            raise InvalidSourceInputError("project scope carries no repository")
-    elif project_id is None or repository_id is None:
-        raise InvalidSourceInputError("repository scope requires project and repository")
 
 
 def _validate_source(source: SourceInput) -> None:
@@ -269,6 +282,19 @@ def _validate_uri(uri: str | None) -> None:
         raise InvalidSourceInputError("uri has an invalid length")
 
 
+def _validate_type_uri(source_type: str, uri: str | None) -> None:
+    """Enforce that ``source_type`` and ``uri`` describe the same kind of source.
+
+    A ``url`` source is a remote document and must say where it came from; a
+    ``text`` source is pasted content and must not claim a location. ``file``
+    sources are unconstrained: their uri is optional provenance.
+    """
+    if source_type == "url" and uri is None:
+        raise InvalidSourceInputError("url source requires a uri")
+    if source_type == "text" and uri is not None:
+        raise InvalidSourceInputError("text source carries no uri")
+
+
 def _validate_content(content: str) -> None:
     if not isinstance(content, str) or not content.strip():
         raise InvalidSourceInputError("content must be a non-empty string")
@@ -283,13 +309,6 @@ def _validate_pagination(limit: int, offset: int) -> None:
         raise InvalidSourceInputError("offset must be an integer")
     if offset < 0:
         raise InvalidSourceInputError("offset must be non-negative")
-
-
-async def _require_source(session: AsyncSession, source_id: uuid.UUID) -> DocumentationSource:
-    row = await session.get(DocumentationSource, source_id)
-    if row is None:
-        raise DocumentationSourceNotFoundError(source_id)
-    return row
 
 
 async def _require_ownership(

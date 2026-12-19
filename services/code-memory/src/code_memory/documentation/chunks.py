@@ -5,6 +5,10 @@ Chunks carry the vectors. Scope is inherited from the source through
 into the Qdrant payload at write time (uuid-qdrant-contract.md §2). Every chunk
 is committed to PostgreSQL before its point is embedded and upserted, and a sync
 failure preserves the committed row (uuid-qdrant-contract.md §3, §7).
+
+Each operation states the scope the source must sit in, and the source decides
+whether the caller may reach the chunk, so a chunk can never be read or written
+across projects by guessing ids.
 """
 
 import uuid
@@ -20,10 +24,10 @@ from code_memory.db_models.documentation import DocumentationChunk, Documentatio
 from code_memory.documentation.errors import (
     ChunkConflictError,
     DocumentationChunkNotFoundError,
-    DocumentationSourceNotFoundError,
     InvalidChunkInputError,
 )
 from code_memory.documentation.hashing import content_hash, is_content_hash
+from code_memory.documentation.ownership import context_matches, require_source, validate_scope
 from code_memory.sync import QdrantSyncService, SyncSummary, VectorRecord
 
 
@@ -51,8 +55,10 @@ class DocumentationChunkService:
 
     Provenance is always derived: ``source_id`` comes from the caller and the
     scope comes from that source, so a chunk can never disagree with its source.
-    Raw database exceptions never escape this API; a duplicate ordinal resolves
-    to a structured :class:`~code_memory.documentation.errors.ChunkConflictError`.
+    Every operation asserts the context the source must sit in, and the source's
+    context decides whether the caller reaches the chunk at all. Raw database
+    exceptions never escape this API; a duplicate ordinal resolves to a
+    structured :class:`~code_memory.documentation.errors.ChunkConflictError`.
     """
 
     def __init__(
@@ -69,9 +75,16 @@ class DocumentationChunkService:
         self._collection = collection if collection is not None else ""
 
     async def insert_chunks(
-        self, source_id: uuid.UUID, chunks: Sequence[ChunkInput]
+        self,
+        source_id: uuid.UUID,
+        chunks: Sequence[ChunkInput],
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
     ) -> list[DocumentationChunk]:
-        """Commit a batch of chunks, then embed and upsert their points."""
+        """Commit a batch of chunks into an in-context source, then embed them."""
+        validate_scope(scope, project_id, repository_id)
         if not chunks:
             return []
         prepared = [self._prepare(chunk) for chunk in chunks]
@@ -82,9 +95,9 @@ class DocumentationChunkService:
             seen_ordinals.add(item.ordinal)
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
-            source = await session.get(DocumentationSource, source_id)
-            if source is None:
-                raise DocumentationSourceNotFoundError(source_id)
+            source = await require_source(
+                session, source_id, scope=scope, project_id=project_id, repository_id=repository_id
+            )
             created: list[DocumentationChunk] = []
             for item in prepared:
                 chunk = DocumentationChunk(
@@ -107,12 +120,20 @@ class DocumentationChunkService:
         await self._sync_chunks(source, created)
         return created
 
-    async def list_chunks(self, source_id: uuid.UUID) -> list[DocumentationChunk]:
-        """List a source's chunks in ordinal order."""
+    async def list_chunks(
+        self,
+        source_id: uuid.UUID,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+    ) -> list[DocumentationChunk]:
+        """List an in-context source's chunks in ordinal order."""
+        validate_scope(scope, project_id, repository_id)
         async with self._sessions() as session:
-            source = await session.get(DocumentationSource, source_id)
-            if source is None:
-                raise DocumentationSourceNotFoundError(source_id)
+            await require_source(
+                session, source_id, scope=scope, project_id=project_id, repository_id=repository_id
+            )
             result = await session.execute(
                 select(DocumentationChunk)
                 .where(DocumentationChunk.source_id == source_id)
@@ -120,11 +141,24 @@ class DocumentationChunkService:
             )
             return list(result.scalars())
 
-    async def get_chunk(self, chunk_id: uuid.UUID) -> DocumentationChunk:
-        """Fetch one chunk; scope is inherited from its source."""
+    async def get_chunk(
+        self,
+        chunk_id: uuid.UUID,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+    ) -> DocumentationChunk:
+        """Fetch one chunk whose source sits inside the caller's asserted context."""
+        validate_scope(scope, project_id, repository_id)
         async with self._sessions() as session:
             chunk = await session.get(DocumentationChunk, chunk_id)
             if chunk is None:
+                raise DocumentationChunkNotFoundError(chunk_id)
+            source = await session.get(DocumentationSource, chunk.source_id)
+            if source is None or not context_matches(
+                source, scope=scope, project_id=project_id, repository_id=repository_id
+            ):
                 raise DocumentationChunkNotFoundError(chunk_id)
             return chunk
 

@@ -27,7 +27,10 @@ Defaults exercised by CM-02-M2 Step 7 (still proposals, not approvals):
   flag. Importance-based eviction remains deferred.
 - **OQ-1** — session-scoped memories still treat `session_id` as an opaque, unauthenticated
   string; caller-supplied project identity is validated against the ownership lattice but is
-  not authentication.
+  not authentication. The Step 7 review corrections make the caller-asserted context a
+  required argument on every memory, source, and chunk operation (see
+  ownership-and-isolation.md Layer 1), so the trust boundary is now explicit at each call,
+  but it remains caller-asserted until an authN layer lands.
 
 ## Resolved
 

@@ -5,6 +5,7 @@ from code_memory.sync.collections import (
 )
 from code_memory.sync.reconcile import QdrantReconciler, ReconcileSummary
 from code_memory.sync.writepath import (
+    DeleteSummary,
     QdrantSyncService,
     SyncFailure,
     SyncSummary,
@@ -13,6 +14,7 @@ from code_memory.sync.writepath import (
 
 __all__ = [
     "CollectionConfigError",
+    "DeleteSummary",
     "QdrantReconciler",
     "QdrantSyncService",
     "ReconcileSummary",

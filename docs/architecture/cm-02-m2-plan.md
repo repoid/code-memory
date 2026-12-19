@@ -155,9 +155,34 @@ Deviations recorded during implementation (all intentional, all tested):
 - **`documentation_sources.content_hash` is immutable.** The table has no `content`
   column, so updating a source mutates only `title`/`uri`/`source_type`.
 - **`QdrantSyncService.delete_records` added.** Collection-scoped point deletion by UUID
-  is not fatal: failures are logged and reported, and the point is left for reconciliation.
+  is not fatal to the PostgreSQL transaction, but it is no longer silent: a failed delete
+  records its ids as pending deletes with a `delete_failed` failure (see "Step 7 review
+  corrections" below).
 - **Timestamps are written app-side** with `datetime.now(UTC)` instead of `func.now()` to
   keep ORM instances usable after commit.
+
+### Step 7 review corrections (implemented)
+
+Three review findings on Step 7 were addressed; nothing outside the reviewed area changed.
+
+1. **Row operations require a caller-asserted ownership context.** Every memory,
+   documentation-source, and chunk operation takes a required keyword-only `scope` plus
+   optional `project_id` / `repository_id` (`session_id` for memory) and only succeeds
+   inside that context. A mismatch is indistinguishable from an unknown id; a context that
+   disagrees with its scope is a structured error. Shared helpers live in
+   `src/code_memory/documentation/ownership.py` (`validate_scope`, `context_matches`,
+   `require_source`) and are mirrored in `AgentMemoryService`. Rationale and the exact
+   comparison rule: [ownership-and-isolation.md](ownership-and-isolation.md) Layer 1.
+2. **Failed mirrored deletes are visible and retryable.** `delete_records` returns a
+   `DeleteSummary`, records each id as pending with a `delete_failed` failure, and
+   `retry_failed` re-issues those deletes alongside preserved-record re-syncs. Repeated
+   failures overwrite the earlier failure for the same id instead of accumulating, and a
+   successful upsert or delete clears the pending state. PostgreSQL is never rolled back.
+   Contract: [uuid-qdrant-contract.md](uuid-qdrant-contract.md) §3 and §7.
+3. **Documentation source type and URI must agree.** `url` sources require a `uri`, `text`
+   sources carry none, and `file` sources may carry either. The rule is enforced on create
+   and on update against the resulting row, so no source can end up in a contradictory
+   state. `content_hash` remains immutable.
 
 ## Step 8 — Schema compatibility gate + docs
 

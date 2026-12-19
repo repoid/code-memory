@@ -253,6 +253,46 @@ async def test_blank_uri_is_rejected(db_engine: AsyncEngine) -> None:
         await service.create_source(_source(source_type="url", uri="  "))
 
 
+async def test_url_source_requires_a_uri(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    with pytest.raises(InvalidSourceInputError):
+        await service.create_source(_source(source_type="url"))
+
+
+async def test_text_source_carries_no_uri(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    with pytest.raises(InvalidSourceInputError):
+        await service.create_source(_source(source_type="text", uri="https://example.org"))
+
+
+async def test_file_source_may_carry_a_uri(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    created = await service.create_source(_source(source_type="file", uri="https://example.org"))
+    assert created.source_type == "file"
+    assert created.uri == "https://example.org"
+
+
+async def test_update_to_url_source_needs_a_uri(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    source = await service.create_source(_source(source_type="file"))
+    with pytest.raises(InvalidSourceInputError):
+        await service.update_source(source.id, SourceUpdate(source_type="url"), scope="global")
+
+
+async def test_update_to_text_source_must_drop_its_uri(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    source = await service.create_source(_source(source_type="url", uri="https://example.org"))
+    with pytest.raises(InvalidSourceInputError):
+        await service.update_source(source.id, SourceUpdate(source_type="text"), scope="global")
+
+
+async def test_clearing_the_uri_of_a_url_source_is_rejected(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    source = await service.create_source(_source(source_type="url", uri="https://example.org"))
+    with pytest.raises(InvalidSourceInputError):
+        await service.update_source(source.id, SourceUpdate(clear_uri=True), scope="global")
+
+
 async def test_supplied_content_hash_must_match_content(db_engine: AsyncEngine) -> None:
     service = _source_service(db_engine)
     with pytest.raises(InvalidSourceInputError):
@@ -288,20 +328,21 @@ async def test_source_id_is_a_uuid7(db_engine: AsyncEngine) -> None:
 async def test_get_source_by_id(db_engine: AsyncEngine) -> None:
     service = _source_service(db_engine)
     source = await service.create_source(_source())
-    assert (await service.get_source(source.id)).id == source.id
+    assert (await service.get_source(source.id, scope="global")).id == source.id
 
 
 async def test_unknown_source_raises(db_engine: AsyncEngine) -> None:
     service = _source_service(db_engine)
     with pytest.raises(DocumentationSourceNotFoundError):
-        await service.get_source(uuid.uuid7())
+        await service.get_source(uuid.uuid7(), scope="global")
 
 
 async def test_get_source_with_mismatched_scope_raises(db_engine: AsyncEngine) -> None:
+    project, _repository = await _register(db_engine, "alpha")
     service = _source_service(db_engine)
     source = await service.create_source(_source())
     with pytest.raises(DocumentationSourceNotFoundError):
-        await service.get_source(source.id, scope="project")
+        await service.get_source(source.id, scope="project", project_id=project.id)
 
 
 async def test_get_source_with_mismatched_project_raises(db_engine: AsyncEngine) -> None:
@@ -311,7 +352,7 @@ async def test_get_source_with_mismatched_project_raises(db_engine: AsyncEngine)
     source = await service.create_source(_source(scope="project", project_id=alpha.id))
 
     with pytest.raises(DocumentationSourceNotFoundError):
-        await service.get_source(source.id, project_id=beta.id)
+        await service.get_source(source.id, scope="project", project_id=beta.id)
 
 
 async def test_list_sources_is_scoped_to_one_project(db_engine: AsyncEngine) -> None:
@@ -370,6 +411,52 @@ async def test_list_sources_rejects_project_scope_without_project(db_engine: Asy
     service = _source_service(db_engine)
     with pytest.raises(InvalidSourceInputError):
         await service.list_sources(scope="project")
+
+
+async def test_global_source_is_not_found_in_a_scoped_context(db_engine: AsyncEngine) -> None:
+    project, _repository = await _register(db_engine, "alpha")
+    service = _source_service(db_engine)
+    source = await service.create_source(_source())
+
+    assert (await service.get_source(source.id, scope="global")).id == source.id
+    with pytest.raises(DocumentationSourceNotFoundError):
+        await service.get_source(source.id, scope="project", project_id=project.id)
+
+
+async def test_update_and_delete_respect_the_context(db_engine: AsyncEngine) -> None:
+    alpha, _alpha_repository = await _register(db_engine, "alpha")
+    beta, _beta_repository = await _register(db_engine, "beta")
+    service = _source_service(db_engine)
+    source = await service.create_source(_source(scope="project", project_id=alpha.id))
+
+    with pytest.raises(DocumentationSourceNotFoundError):
+        await service.update_source(
+            source.id, SourceUpdate(title="Renamed"), scope="project", project_id=beta.id
+        )
+    with pytest.raises(DocumentationSourceNotFoundError):
+        await service.delete_source(source.id, scope="project", project_id=beta.id)
+
+    async with db_engine.connect() as connection:
+        title = (
+            await connection.execute(
+                select(DocumentationSource.title).where(DocumentationSource.id == source.id)
+            )
+        ).scalar_one()
+    assert title == source.title
+
+
+async def test_inconsistent_context_is_rejected(db_engine: AsyncEngine) -> None:
+    service = _source_service(db_engine)
+    with pytest.raises(InvalidSourceInputError):
+        await service.get_source(uuid.uuid7(), scope="global", project_id=uuid.uuid7())
+    with pytest.raises(InvalidSourceInputError):
+        await service.get_source(uuid.uuid7(), scope="project")
+    with pytest.raises(InvalidSourceInputError):
+        await service.get_source(uuid.uuid7(), scope="repository", project_id=uuid.uuid7())
+    with pytest.raises(InvalidSourceInputError):
+        await service.update_source(
+            uuid.uuid7(), SourceUpdate(title="Renamed"), scope="global", repository_id=uuid.uuid7()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +533,8 @@ async def test_update_source_preserves_identity_and_hash(db_engine: AsyncEngine)
     updated = await service.update_source(
         source.id,
         SourceUpdate(title="Renamed", uri="https://example.org/docs", source_type="url"),
+        scope="project",
+        project_id=project.id,
     )
 
     assert updated.id == source.id
@@ -458,8 +547,8 @@ async def test_update_source_preserves_identity_and_hash(db_engine: AsyncEngine)
 
 async def test_update_source_clears_uri(db_engine: AsyncEngine) -> None:
     service = _source_service(db_engine)
-    source = await service.create_source(_source(source_type="url", uri="https://example.org"))
-    updated = await service.update_source(source.id, SourceUpdate(clear_uri=True))
+    source = await service.create_source(_source(source_type="file", uri="https://example.org"))
+    updated = await service.update_source(source.id, SourceUpdate(clear_uri=True), scope="global")
     assert updated.uri is None
 
 
@@ -467,13 +556,13 @@ async def test_update_source_rejects_unknown_source_type(db_engine: AsyncEngine)
     service = _source_service(db_engine)
     source = await service.create_source(_source())
     with pytest.raises(InvalidSourceInputError):
-        await service.update_source(source.id, SourceUpdate(source_type="wiki"))
+        await service.update_source(source.id, SourceUpdate(source_type="wiki"), scope="global")
 
 
 async def test_update_unknown_source_raises(db_engine: AsyncEngine) -> None:
     service = _source_service(db_engine)
     with pytest.raises(DocumentationSourceNotFoundError):
-        await service.update_source(uuid.uuid7(), SourceUpdate(title="Renamed"))
+        await service.update_source(uuid.uuid7(), SourceUpdate(title="Renamed"), scope="global")
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +576,9 @@ async def test_insert_chunks_preserves_ordinals_and_provenance(db_engine: AsyncE
     source = await service.create_source(_source())
 
     created = await chunks.insert_chunks(
-        source.id, [_chunk(0), _chunk(1), _chunk(2, token_count=7, start_char=0, end_char=10)]
+        source.id,
+        [_chunk(0), _chunk(1), _chunk(2, token_count=7, start_char=0, end_char=10)],
+        scope="global",
     )
 
     assert [chunk.ordinal for chunk in created] == [0, 1, 2]
@@ -503,9 +594,9 @@ async def test_list_chunks_is_ordered_by_ordinal(db_engine: AsyncEngine) -> None
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    await chunks.insert_chunks(source.id, [_chunk(2), _chunk(0), _chunk(1)])
+    await chunks.insert_chunks(source.id, [_chunk(2), _chunk(0), _chunk(1)], scope="global")
 
-    found = await chunks.list_chunks(source.id)
+    found = await chunks.list_chunks(source.id, scope="global")
 
     assert [chunk.ordinal for chunk in found] == [0, 1, 2]
 
@@ -513,7 +604,7 @@ async def test_list_chunks_is_ordered_by_ordinal(db_engine: AsyncEngine) -> None
 async def test_insert_chunks_for_unknown_source_raises(db_engine: AsyncEngine) -> None:
     chunks = _chunk_service(db_engine)
     with pytest.raises(DocumentationSourceNotFoundError):
-        await chunks.insert_chunks(uuid.uuid7(), [_chunk(0)])
+        await chunks.insert_chunks(uuid.uuid7(), [_chunk(0)], scope="global")
 
 
 async def test_duplicate_ordinal_in_one_batch_is_rejected(db_engine: AsyncEngine) -> None:
@@ -521,16 +612,16 @@ async def test_duplicate_ordinal_in_one_batch_is_rejected(db_engine: AsyncEngine
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
     with pytest.raises(InvalidChunkInputError):
-        await chunks.insert_chunks(source.id, [_chunk(0), _chunk(0)])
+        await chunks.insert_chunks(source.id, [_chunk(0), _chunk(0)], scope="global")
 
 
 async def test_duplicate_ordinal_across_batches_is_rejected(db_engine: AsyncEngine) -> None:
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    await chunks.insert_chunks(source.id, [_chunk(0)])
+    await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
     with pytest.raises(ChunkConflictError) as excinfo:
-        await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)])
+        await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)], scope="global")
     assert excinfo.value.code == "chunk_conflict"
 
 
@@ -538,12 +629,12 @@ async def test_conflicting_batch_rolls_back_entirely(db_engine: AsyncEngine) -> 
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    await chunks.insert_chunks(source.id, [_chunk(0)])
+    await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
 
     with pytest.raises(ChunkConflictError):
-        await chunks.insert_chunks(source.id, [_chunk(1), _chunk(0)])
+        await chunks.insert_chunks(source.id, [_chunk(1), _chunk(0)], scope="global")
 
-    assert [chunk.ordinal for chunk in await chunks.list_chunks(source.id)] == [0]
+    assert [chunk.ordinal for chunk in await chunks.list_chunks(source.id, scope="global")] == [0]
 
 
 async def test_chunk_validation_rejects_bad_input(db_engine: AsyncEngine) -> None:
@@ -552,18 +643,22 @@ async def test_chunk_validation_rejects_bad_input(db_engine: AsyncEngine) -> Non
     source = await sources.create_source(_source())
 
     with pytest.raises(InvalidChunkInputError):
-        await chunks.insert_chunks(source.id, [ChunkInput(ordinal=-1, content="x")])
+        await chunks.insert_chunks(source.id, [ChunkInput(ordinal=-1, content="x")], scope="global")
     with pytest.raises(InvalidChunkInputError):
-        await chunks.insert_chunks(source.id, [ChunkInput(ordinal=0, content="")])
-    with pytest.raises(InvalidChunkInputError):
-        await chunks.insert_chunks(source.id, [ChunkInput(ordinal=0, content="x", token_count=-1)])
+        await chunks.insert_chunks(source.id, [ChunkInput(ordinal=0, content="")], scope="global")
     with pytest.raises(InvalidChunkInputError):
         await chunks.insert_chunks(
-            source.id, [ChunkInput(ordinal=0, content="x", start_char=5, end_char=2)]
+            source.id, [ChunkInput(ordinal=0, content="x", token_count=-1)], scope="global"
         )
     with pytest.raises(InvalidChunkInputError):
         await chunks.insert_chunks(
-            source.id, [ChunkInput(ordinal=0, content="x", content_hash="a" * 40)]
+            source.id,
+            [ChunkInput(ordinal=0, content="x", start_char=5, end_char=2)],
+            scope="global",
+        )
+    with pytest.raises(InvalidChunkInputError):
+        await chunks.insert_chunks(
+            source.id, [ChunkInput(ordinal=0, content="x", content_hash="a" * 40)], scope="global"
         )
 
 
@@ -573,7 +668,7 @@ async def test_chunk_content_hash_must_match_content(db_engine: AsyncEngine) -> 
     source = await sources.create_source(_source())
     with pytest.raises(InvalidChunkInputError):
         await chunks.insert_chunks(
-            source.id, [ChunkInput(ordinal=0, content="x", content_hash="f" * 64)]
+            source.id, [ChunkInput(ordinal=0, content="x", content_hash="f" * 64)], scope="global"
         )
 
 
@@ -581,21 +676,21 @@ async def test_get_chunk_by_id(db_engine: AsyncEngine) -> None:
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
-    assert (await chunks.get_chunk(created[0].id)).id == created[0].id
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
+    assert (await chunks.get_chunk(created[0].id, scope="global")).id == created[0].id
 
 
 async def test_unknown_chunk_raises(db_engine: AsyncEngine) -> None:
     chunks = _chunk_service(db_engine)
     with pytest.raises(DocumentationChunkNotFoundError):
-        await chunks.get_chunk(uuid.uuid7())
+        await chunks.get_chunk(uuid.uuid7(), scope="global")
 
 
 async def test_empty_batch_is_a_no_op(db_engine: AsyncEngine) -> None:
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    assert await chunks.insert_chunks(source.id, []) == []
+    assert await chunks.insert_chunks(source.id, [], scope="global") == []
 
 
 async def test_chunks_are_isolated_per_source(db_engine: AsyncEngine) -> None:
@@ -605,11 +700,48 @@ async def test_chunks_are_isolated_per_source(db_engine: AsyncEngine) -> None:
     second = await sources.create_source(
         _source(title="Second", content="Another document entirely.")
     )
-    await chunks.insert_chunks(first.id, [_chunk(0)])
-    await chunks.insert_chunks(second.id, [_chunk(0)])
+    await chunks.insert_chunks(first.id, [_chunk(0)], scope="global")
+    await chunks.insert_chunks(second.id, [_chunk(0)], scope="global")
 
-    assert [chunk.source_id for chunk in await chunks.list_chunks(first.id)] == [first.id]
-    assert [chunk.source_id for chunk in await chunks.list_chunks(second.id)] == [second.id]
+    assert [chunk.source_id for chunk in await chunks.list_chunks(first.id, scope="global")] == [
+        first.id
+    ]
+    assert [chunk.source_id for chunk in await chunks.list_chunks(second.id, scope="global")] == [
+        second.id
+    ]
+
+
+async def test_chunks_respect_the_caller_context(db_engine: AsyncEngine) -> None:
+    alpha, _alpha_repository = await _register(db_engine, "alpha")
+    beta, _beta_repository = await _register(db_engine, "beta")
+    sources = _source_service(db_engine)
+    chunks = _chunk_service(db_engine)
+    source = await sources.create_source(_source(scope="project", project_id=alpha.id))
+
+    created = await chunks.insert_chunks(
+        source.id, [_chunk(0)], scope="project", project_id=alpha.id
+    )
+
+    assert (await chunks.get_chunk(created[0].id, scope="project", project_id=alpha.id)).id == (
+        created[0].id
+    )
+    with pytest.raises(DocumentationSourceNotFoundError):
+        await chunks.list_chunks(source.id, scope="project", project_id=beta.id)
+    with pytest.raises(DocumentationSourceNotFoundError):
+        await chunks.insert_chunks(source.id, [_chunk(1)], scope="project", project_id=beta.id)
+    with pytest.raises(DocumentationChunkNotFoundError):
+        await chunks.get_chunk(created[0].id, scope="project", project_id=beta.id)
+
+
+async def test_chunks_of_a_global_source_need_a_global_context(db_engine: AsyncEngine) -> None:
+    project, _repository = await _register(db_engine, "alpha")
+    sources = _source_service(db_engine)
+    chunks = _chunk_service(db_engine)
+    source = await sources.create_source(_source())
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
+
+    with pytest.raises(DocumentationChunkNotFoundError):
+        await chunks.get_chunk(created[0].id, scope="project", project_id=project.id)
 
 
 # ---------------------------------------------------------------------------
@@ -621,13 +753,13 @@ async def test_delete_source_cascades_its_chunks(db_engine: AsyncEngine) -> None
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    created = await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)], scope="global")
 
-    deleted = await sources.delete_source(source.id)
+    deleted = await sources.delete_source(source.id, scope="global")
 
     assert sorted(deleted) == sorted(chunk.id for chunk in created)
     with pytest.raises(DocumentationSourceNotFoundError):
-        await sources.get_source(source.id)
+        await sources.get_source(source.id, scope="global")
     async with db_engine.connect() as connection:
         remaining = (
             await connection.execute(
@@ -642,18 +774,18 @@ async def test_delete_source_keeps_other_sources_chunks(db_engine: AsyncEngine) 
     chunks = _chunk_service(db_engine)
     first = await sources.create_source(_source())
     second = await sources.create_source(_source(title="Second", content="Different content."))
-    await chunks.insert_chunks(first.id, [_chunk(0)])
-    await chunks.insert_chunks(second.id, [_chunk(0)])
+    await chunks.insert_chunks(first.id, [_chunk(0)], scope="global")
+    await chunks.insert_chunks(second.id, [_chunk(0)], scope="global")
 
-    await sources.delete_source(first.id)
+    await sources.delete_source(first.id, scope="global")
 
-    assert len(await chunks.list_chunks(second.id)) == 1
+    assert len(await chunks.list_chunks(second.id, scope="global")) == 1
 
 
 async def test_delete_unknown_source_raises(db_engine: AsyncEngine) -> None:
     sources = _source_service(db_engine)
     with pytest.raises(DocumentationSourceNotFoundError):
-        await sources.delete_source(uuid.uuid7())
+        await sources.delete_source(uuid.uuid7(), scope="global")
 
 
 async def _all_chunks(db_engine: AsyncEngine) -> list[DocumentationChunk]:
@@ -675,7 +807,13 @@ async def test_chunk_point_carries_uuid_and_source_scope(db_engine: AsyncEngine)
         _source(scope="repository", project_id=project.id, repository_id=repository.id)
     )
 
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
+    created = await chunks.insert_chunks(
+        source.id,
+        [_chunk(0)],
+        scope="repository",
+        project_id=project.id,
+        repository_id=repository.id,
+    )
 
     client.upsert.assert_awaited_once()
     call = client.upsert.await_args.kwargs
@@ -699,7 +837,7 @@ async def test_global_source_chunk_payload_omits_ownership(db_engine: AsyncEngin
     chunks = _chunk_service(db_engine, client)
     source = await sources.create_source(_source())
 
-    await chunks.insert_chunks(source.id, [_chunk(0)])
+    await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
 
     payload = client.upsert.await_args.kwargs["points"][0].payload
     assert payload["scope"] == "global"
@@ -713,7 +851,7 @@ async def test_chunks_are_committed_before_the_point_is_upserted(db_engine: Asyn
     chunks = _chunk_service(db_engine, client)
     source = await sources.create_source(_source())
 
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
 
     async with db_engine.connect() as connection:
         stored = (
@@ -737,9 +875,9 @@ async def test_embedding_failure_preserves_chunks_and_records_failure(
     )
     source = await sources.create_source(_source())
 
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
 
-    assert (await chunks.get_chunk(created[0].id)).id == created[0].id
+    assert (await chunks.get_chunk(created[0].id, scope="global")).id == created[0].id
     assert len(_sync(chunks).failures) == 1
     client.upsert.assert_not_awaited()
 
@@ -751,9 +889,9 @@ async def test_upsert_failure_preserves_chunks_and_records_failure(db_engine: As
     chunks = _chunk_service(db_engine, client)
     source = await sources.create_source(_source())
 
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
 
-    assert (await chunks.get_chunk(created[0].id)).id == created[0].id
+    assert (await chunks.get_chunk(created[0].id, scope="global")).id == created[0].id
     assert len(_sync(chunks).failures) == 1
 
 
@@ -766,7 +904,7 @@ async def test_retry_failed_resyncs_preserved_chunks(db_engine: AsyncEngine) -> 
         db_engine, sync=QdrantSyncService(client, provider), collection=CHUNK_COLLECTION
     )
     source = await sources.create_source(_source())
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
     assert len(_sync(chunks).failures) == 1
 
     provider.fail = False
@@ -782,9 +920,9 @@ async def test_delete_source_removes_chunk_points(db_engine: AsyncEngine) -> Non
     sources = _source_service(db_engine, client)
     chunks = _chunk_service(db_engine, client)
     source = await sources.create_source(_source())
-    created = await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)])
+    created = await chunks.insert_chunks(source.id, [_chunk(0), _chunk(1)], scope="global")
 
-    await sources.delete_source(source.id)
+    await sources.delete_source(source.id, scope="global")
 
     assert sorted(client.delete.await_args.kwargs["points_selector"].points) == sorted(
         str(chunk.id) for chunk in created
@@ -795,8 +933,8 @@ async def test_persistence_without_a_vector_store(db_engine: AsyncEngine) -> Non
     sources = _source_service(db_engine)
     chunks = _chunk_service(db_engine)
     source = await sources.create_source(_source())
-    created = await chunks.insert_chunks(source.id, [_chunk(0)])
-    assert (await chunks.get_chunk(created[0].id)).id == created[0].id
+    created = await chunks.insert_chunks(source.id, [_chunk(0)], scope="global")
+    assert (await chunks.get_chunk(created[0].id, scope="global")).id == created[0].id
 
 
 async def test_sync_and_collection_must_be_supplied_together(db_engine: AsyncEngine) -> None:

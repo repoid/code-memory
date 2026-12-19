@@ -286,22 +286,24 @@ async def test_crud_lifecycle_preserves_identity(db_engine: AsyncEngine) -> None
     assert created.updated_at is not None
     assert created.last_accessed_at is None
 
-    fetched = await service.get_memory(created.id)
+    fetched = await service.get_memory(created.id, scope="global")
     assert fetched.id == created.id
     assert fetched.last_accessed_at is not None
 
-    updated = await service.update_memory(created.id, MemoryUpdate(title="Renamed", importance=42))
+    updated = await service.update_memory(
+        created.id, MemoryUpdate(title="Renamed", importance=42), scope="global"
+    )
     assert updated.id == created.id
     assert updated.title == "Renamed"
     assert updated.importance == 42
     assert updated.content == created.content
 
-    archived = await service.archive_memory(created.id)
+    archived = await service.archive_memory(created.id, scope="global")
     assert archived.expires_at is not None
 
-    await service.delete_memory(created.id)
+    await service.delete_memory(created.id, scope="global")
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(created.id)
+        await service.get_memory(created.id, scope="global")
 
 
 async def test_update_does_not_change_identity_or_ownership(db_engine: AsyncEngine) -> None:
@@ -313,6 +315,9 @@ async def test_update_does_not_change_identity_or_ownership(db_engine: AsyncEngi
     updated = await service.update_memory(
         created.id,
         MemoryUpdate(content="Rewritten content", memory_type="convention", expires_at=None),
+        scope="repository",
+        project_id=project.id,
+        repository_id=repository.id,
     )
     assert updated.id == created.id
     assert updated.scope == created.scope
@@ -327,7 +332,9 @@ async def test_update_clears_expiration(db_engine: AsyncEngine) -> None:
     service = _service(db_engine)
     created = await service.create_memory(_memory(expires_at=datetime.now(UTC) + timedelta(days=1)))
     assert created.expires_at is not None
-    updated = await service.update_memory(created.id, MemoryUpdate(clear_expires=True))
+    updated = await service.update_memory(
+        created.id, MemoryUpdate(clear_expires=True), scope="global"
+    )
     assert updated.expires_at is None
 
 
@@ -337,8 +344,8 @@ async def test_get_in_another_project_is_not_found(db_engine: AsyncEngine) -> No
     service = _service(db_engine)
     memory = await service.create_memory(_memory(scope="project", project_id=alpha.id))
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(memory.id, project_id=beta.id)
-    fetched = await service.get_memory(memory.id, project_id=alpha.id)
+        await service.get_memory(memory.id, scope="project", project_id=beta.id)
+    fetched = await service.get_memory(memory.id, scope="project", project_id=alpha.id)
     assert fetched.id == memory.id
 
 
@@ -352,10 +359,79 @@ async def test_get_by_id_with_matching_scope_succeeds(db_engine: AsyncEngine) ->
         await service.get_memory(memory.id, scope="global")
 
 
+async def test_get_global_memory_in_a_scoped_context_is_not_found(db_engine: AsyncEngine) -> None:
+    project, _repository = await _register(db_engine, "alpha")
+    service = _service(db_engine)
+    memory = await service.create_memory(_memory())
+    assert (await service.get_memory(memory.id, scope="global")).id == memory.id
+    with pytest.raises(MemoryNotFoundError):
+        await service.get_memory(memory.id, scope="project", project_id=project.id)
+
+
+async def test_update_and_archive_and_delete_respect_the_context(db_engine: AsyncEngine) -> None:
+    alpha, _alpha_repo = await _register(db_engine, "alpha")
+    beta, _beta_repo = await _register(db_engine, "beta")
+    service = _service(db_engine)
+    memory = await service.create_memory(_memory(scope="project", project_id=alpha.id))
+
+    with pytest.raises(MemoryNotFoundError):
+        await service.update_memory(
+            memory.id, MemoryUpdate(title="Renamed"), scope="project", project_id=beta.id
+        )
+    with pytest.raises(MemoryNotFoundError):
+        await service.archive_memory(memory.id, scope="project", project_id=beta.id)
+    with pytest.raises(MemoryNotFoundError):
+        await service.delete_memory(memory.id, scope="project", project_id=beta.id)
+
+    async with db_engine.connect() as connection:
+        row = (
+            await connection.execute(select(AgentMemory).where(AgentMemory.id == memory.id))
+        ).one_or_none()
+    assert row is not None
+    assert row.title == memory.title
+    assert row.expires_at is None
+
+
+async def test_session_memory_can_narrow_to_its_project(db_engine: AsyncEngine) -> None:
+    alpha, _alpha_repo = await _register(db_engine, "alpha")
+    beta, _beta_repo = await _register(db_engine, "beta")
+    service = _service(db_engine)
+    memory = await service.create_memory(
+        _memory(scope="session", project_id=alpha.id, session_id="s1")
+    )
+    assert (
+        await service.get_memory(memory.id, scope="session", session_id="s1", project_id=alpha.id)
+    ).id == memory.id
+    assert (await service.get_memory(memory.id, scope="session", session_id="s1")).id == memory.id
+    with pytest.raises(MemoryNotFoundError):
+        await service.get_memory(memory.id, scope="session", session_id="s1", project_id=beta.id)
+    with pytest.raises(MemoryNotFoundError):
+        await service.get_memory(memory.id, scope="session", session_id="s2")
+
+
+async def test_inconsistent_context_is_rejected(db_engine: AsyncEngine) -> None:
+    project, repository = await _register(db_engine, "alpha")
+    service = _service(db_engine)
+    memory = await service.create_memory(
+        _memory(scope="repository", project_id=project.id, repository_id=repository.id)
+    )
+
+    with pytest.raises(InvalidMemoryScopeError):
+        await service.get_memory(memory.id, scope="global", project_id=project.id)
+    with pytest.raises(InvalidMemoryScopeError):
+        await service.get_memory(memory.id, scope="project")
+    with pytest.raises(InvalidMemoryScopeError):
+        await service.get_memory(
+            memory.id, scope="repository", project_id=project.id, session_id="s1"
+        )
+    with pytest.raises(InvalidMemoryScopeError):
+        await service.update_memory(memory.id, MemoryUpdate(title="Renamed"), scope="repository")
+
+
 async def test_delete_unknown_memory_raises(db_engine: AsyncEngine) -> None:
     service = _service(db_engine)
     with pytest.raises(MemoryNotFoundError):
-        await service.delete_memory(uuid.uuid7())
+        await service.delete_memory(uuid.uuid7(), scope="global")
 
 
 async def test_list_filters_by_explicit_scope(db_engine: AsyncEngine) -> None:
@@ -417,7 +493,7 @@ async def test_expired_memory_is_excluded_from_retrieval(db_engine: AsyncEngine)
         _memory(expires_at=datetime.now(UTC) - timedelta(minutes=1))
     )
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(memory.id)
+        await service.get_memory(memory.id, scope="global")
     assert await service.list_memories(scope="global") == []
 
 
@@ -434,8 +510,8 @@ async def test_sweep_expired_removes_rows_and_points(db_engine: AsyncEngine) -> 
     assert summary.expired == 1
     assert summary.points_deleted == 1
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(expired.id)
-    assert (await service.get_memory(fresh.id)).id == fresh.id
+        await service.get_memory(expired.id, scope="global")
+    assert (await service.get_memory(fresh.id, scope="global")).id == fresh.id
     deleted = client.delete.await_args.kwargs["points_selector"].points
     assert deleted == [str(expired.id)]
 
@@ -452,12 +528,12 @@ async def test_archive_then_sweep_removes_the_row(db_engine: AsyncEngine) -> Non
     client = _mock_client()
     service = _service(db_engine, client)
     memory = await service.create_memory(_memory())
-    await service.archive_memory(memory.id)
+    await service.archive_memory(memory.id, scope="global")
     assert client.delete.await_args.kwargs["points_selector"].points == [str(memory.id)]
     summary = await service.sweep_expired()
     assert summary.expired == 1
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(memory.id)
+        await service.get_memory(memory.id, scope="global")
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +582,7 @@ async def test_embedding_failure_preserves_row_and_records_failure(db_engine: As
 
     memory = await service.create_memory(_memory())
 
-    assert (await service.get_memory(memory.id)).id == memory.id
+    assert (await service.get_memory(memory.id, scope="global")).id == memory.id
     assert len(_sync(service).failures) == 1
     client.upsert.assert_not_awaited()
 
@@ -518,8 +594,29 @@ async def test_upsert_failure_preserves_row_and_records_failure(db_engine: Async
 
     memory = await service.create_memory(_memory())
 
-    assert (await service.get_memory(memory.id)).id == memory.id
+    assert (await service.get_memory(memory.id, scope="global")).id == memory.id
     assert len(_sync(service).failures) == 1
+
+
+async def test_failed_mirror_delete_is_recorded_and_retried(db_engine: AsyncEngine) -> None:
+    client = _mock_client()
+    client.delete.side_effect = RuntimeError("qdrant unavailable")
+    service = _service(db_engine, client)
+
+    memory = await service.create_memory(_memory())
+    await service.delete_memory(memory.id, scope="global")
+
+    with pytest.raises(MemoryNotFoundError):
+        await service.get_memory(memory.id, scope="global")
+    assert [failure.record_id for failure in _sync(service).failures] == [memory.id]
+    assert [failure.stage for failure in _sync(service).failures] == ["delete_failed"]
+
+    client.delete.side_effect = None
+    retry = await _sync(service).retry_failed(COLLECTION)
+
+    assert retry.synced == 1
+    assert _sync(service).failures == ()
+    assert client.delete.await_count == 2
 
 
 async def test_retry_failed_resyncs_a_preserved_row(db_engine: AsyncEngine) -> None:
@@ -547,7 +644,7 @@ async def test_update_with_new_content_re_embeds(db_engine: AsyncEngine) -> None
     memory = await service.create_memory(_memory(content="original"))
     assert client.upsert.await_count == 1
 
-    await service.update_memory(memory.id, MemoryUpdate(content="rewritten"))
+    await service.update_memory(memory.id, MemoryUpdate(content="rewritten"), scope="global")
 
     assert client.upsert.await_count == 2
     first_hash = client.upsert.await_args_list[0].kwargs["points"][0].payload["content_hash"]
@@ -561,7 +658,9 @@ async def test_update_of_metadata_does_not_re_embed(db_engine: AsyncEngine) -> N
     memory = await service.create_memory(_memory())
     assert client.upsert.await_count == 1
 
-    await service.update_memory(memory.id, MemoryUpdate(title="Renamed", importance=10))
+    await service.update_memory(
+        memory.id, MemoryUpdate(title="Renamed", importance=10), scope="global"
+    )
 
     assert client.upsert.await_count == 1
 
@@ -571,7 +670,7 @@ async def test_delete_removes_the_point(db_engine: AsyncEngine) -> None:
     service = _service(db_engine, client)
     memory = await service.create_memory(_memory())
 
-    await service.delete_memory(memory.id)
+    await service.delete_memory(memory.id, scope="global")
 
     assert client.delete.await_args.kwargs["points_selector"].points == [str(memory.id)]
 
@@ -581,12 +680,12 @@ async def test_archive_removes_the_point_but_keeps_the_row(db_engine: AsyncEngin
     service = _service(db_engine, client)
     memory = await service.create_memory(_memory())
 
-    await service.archive_memory(memory.id)
+    await service.archive_memory(memory.id, scope="global")
 
     assert client.delete.await_args.kwargs["points_selector"].points == [str(memory.id)]
     # get_memory hides archived rows, so the surviving row is checked directly.
     with pytest.raises(MemoryNotFoundError):
-        await service.get_memory(memory.id)
+        await service.get_memory(memory.id, scope="global")
     async with db_engine.connect() as connection:
         row = (
             await connection.execute(select(AgentMemory).where(AgentMemory.id == memory.id))
@@ -599,4 +698,4 @@ async def test_archive_removes_the_point_but_keeps_the_row(db_engine: AsyncEngin
 async def test_persistence_without_a_vector_store(db_engine: AsyncEngine) -> None:
     service = _service(db_engine)
     memory = await service.create_memory(_memory())
-    assert (await service.get_memory(memory.id)).id == memory.id
+    assert (await service.get_memory(memory.id, scope="global")).id == memory.id

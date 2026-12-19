@@ -13,8 +13,10 @@ from qdrant_client.http import models as qm
 from code_memory.embeddings import EmbeddingError, EmbeddingProvider, EmbeddingResult
 from code_memory.sync.reconcile import QdrantReconciler, ReconcileSummary
 from code_memory.sync.writepath import (
+    DELETE_FAILED,
     EMBEDDING_FAILED,
     UPSERT_FAILED,
+    DeleteSummary,
     QdrantSyncService,
     SyncSummary,
     VectorRecord,
@@ -270,6 +272,134 @@ async def test_mixed_success_and_failure_batches_retain_remaining_failures() -> 
 
 
 # ---------------------------------------------------------------------------
+# Delete path: visibility and retryability of a failed mirrored delete
+# ---------------------------------------------------------------------------
+
+
+async def test_delete_records_reports_the_deleted_count() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    ids = [_record().id, _record().id]
+
+    summary = await service.delete_records("code_chunks", ids)
+
+    assert summary == DeleteSummary(deleted=2, failed=0)
+    assert service.failures == ()
+    client.delete.assert_awaited_once()
+
+
+async def test_delete_records_without_ids_is_a_noop() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+
+    summary = await service.delete_records("code_chunks", [])
+
+    assert summary == DeleteSummary(deleted=0, failed=0)
+    client.delete.assert_not_awaited()
+
+
+async def test_failed_delete_is_recorded_as_a_diagnostic() -> None:
+    client = _mock_client()
+    client.delete.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    summary = await service.delete_records("code_chunks", [record.id])
+
+    assert summary.deleted == 0
+    assert summary.failed == 1
+    assert len(summary.failures) == 1
+    assert summary.failures[0].collection == "code_chunks"
+    assert summary.failures[0].record_id == record.id
+    assert summary.failures[0].stage == DELETE_FAILED
+    assert summary.failures[0].error_type == "RuntimeError"
+    assert service.failures == summary.failures
+
+
+async def test_retry_failed_finishes_a_failed_delete() -> None:
+    client = _mock_client()
+    client.delete.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    await service.delete_records("code_chunks", [record.id])
+
+    client.delete.side_effect = None
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry == SyncSummary(synced=1, skipped=0, failed=0)
+    assert service.failures == ()
+    client.delete.assert_awaited_with(
+        collection_name="code_chunks", points_selector=qm.PointIdsList(points=[str(record.id)])
+    )
+
+
+async def test_retry_failed_keeps_one_failure_per_pending_delete_id() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    records = [_record(), _record()]
+
+    client.delete.side_effect = RuntimeError("qdrant down")
+    await service.delete_records("code_chunks", [record.id for record in records])
+    assert len(service.failures) == 2
+
+    client.delete.side_effect = ValueError("still down")
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 0
+    assert retry.failed == 2
+    assert len(service.failures) == 2
+    assert {failure.record_id for failure in service.failures} == {record.id for record in records}
+    assert all(failure.stage == DELETE_FAILED for failure in service.failures)
+    assert all(failure.error_type == "ValueError" for failure in service.failures)
+
+
+async def test_repeated_failure_for_one_id_keeps_a_single_failure() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    client.delete.side_effect = RuntimeError("first")
+    await service.delete_records("code_chunks", [record.id])
+    client.delete.side_effect = RuntimeError("second")
+    await service.delete_records("code_chunks", [record.id])
+
+    assert len(service.failures) == 1
+    assert service.failures[0].record_id == record.id
+    assert service.failures[0].stage == DELETE_FAILED
+
+
+async def test_successful_upsert_clears_a_pending_delete() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    client.delete.side_effect = RuntimeError("qdrant down")
+    await service.delete_records("code_chunks", [record.id])
+    assert len(service.failures) == 1
+
+    client.delete.side_effect = None
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert service.failures == ()
+
+    client.delete.side_effect = RuntimeError("qdrant down")
+    second = await service.delete_records("code_chunks", [record.id])
+
+    assert second.deleted == 0
+    assert second.failed == 1
+    assert len(second.failures) == 1
+
+
+# ---------------------------------------------------------------------------
 # Reconciliation skeleton
 # ---------------------------------------------------------------------------
 
@@ -485,6 +615,6 @@ async def _async_return(items: list[VectorRecord]) -> list[VectorRecord]:
     return items
 
 
-@pytest.mark.parametrize("stage", [EMBEDDING_FAILED, UPSERT_FAILED])
+@pytest.mark.parametrize("stage", [EMBEDDING_FAILED, UPSERT_FAILED, DELETE_FAILED])
 async def test_failure_stage_constants_are_stable(stage: str) -> None:
-    assert stage in ("embedding_failed", "upsert_failed")
+    assert stage in ("embedding_failed", "upsert_failed", "delete_failed")

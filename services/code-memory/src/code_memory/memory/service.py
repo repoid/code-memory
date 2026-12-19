@@ -9,7 +9,9 @@ and is surfaced through the sync service's failure tracking
 Scope and ownership follow the lattice the database CHECK constraints enforce
 (ownership-and-isolation.md). Caller-supplied project identity is not
 authentication or authorization (OQ-1, deferred to CM-03): the service trusts
-the scope the caller states and enforces the lattice around it.
+the scope the caller states and enforces the lattice around it. Every read,
+update, archive, and delete states the scope it operates in, so an operation
+never silently reaches into another project's context.
 """
 
 import hashlib
@@ -100,13 +102,19 @@ class MemorySweepSummary:
 class AgentMemoryService:
     """Create, read, update, archive, delete, and sweep agent memories.
 
+    Every operation except ``create_memory`` and ``sweep_expired`` requires the
+    caller to assert the context the memory must sit in: ``scope`` is mandatory
+    and ``project_id``/``repository_id``/``session_id`` narrow it. A memory whose
+    scope or ownership disagrees with that context is indistinguishable from an
+    unknown id — both raise
+    :class:`~code_memory.memory.errors.MemoryNotFoundError` — so a memory cannot
+    be read, updated, or deleted across projects by guessing ids. An inconsistent
+    context (for example ``global`` with a ``project_id``) is a caller mistake and
+    raises :class:`~code_memory.memory.errors.InvalidMemoryScopeError`.
+
     Retrieval (``get_memory`` and ``list_memories``) never returns an expired
-    memory and never crosses the requested scope, so an archived memory — one
-    whose ``expires_at`` has passed — disappears from retrieval immediately and
-    is removed by :meth:`sweep_expired`. Direct id lookups that fail, whether
-    from an unknown id or an out-of-scope one, raise the same
-    :class:`~code_memory.memory.errors.MemoryNotFoundError` so a memory cannot
-    be probed across projects by guessing ids.
+    memory, so an archived memory — one whose ``expires_at`` has passed —
+    disappears from retrieval immediately and is removed by ``sweep_expired``.
 
     Passing ``sync`` and ``collection`` enables the derived Qdrant index; both
     are optional so persistence can be exercised without a vector store.
@@ -157,24 +165,25 @@ class AgentMemoryService:
         self,
         memory_id: uuid.UUID,
         *,
-        scope: str | None = None,
+        scope: str,
         project_id: uuid.UUID | None = None,
         repository_id: uuid.UUID | None = None,
         session_id: str | None = None,
     ) -> AgentMemory:
-        """Fetch one memory, optionally constrained to a scope.
+        """Fetch one memory inside the caller's asserted context.
 
-        Supplying scope arguments requires the row to match them; a mismatch
-        raises :class:`~code_memory.memory.errors.MemoryNotFoundError`, so a
-        caller cannot read another project's memory by id.
+        The row must match ``scope`` and every supplied ownership column; a
+        mismatch raises :class:`~code_memory.memory.errors.MemoryNotFoundError`,
+        exactly as an unknown id does.
         """
+        _validate_scope(scope, project_id, repository_id, session_id)
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
             row = await session.get(AgentMemory, memory_id)
             if (
                 row is None
                 or _expired(row, now)
-                or not _row_matches(
+                or not _context_matches(
                     row,
                     scope=scope,
                     project_id=project_id,
@@ -221,12 +230,24 @@ class AgentMemoryService:
             result = await session.execute(statement.limit(limit).offset(offset))
             return list(result.scalars())
 
-    async def update_memory(self, memory_id: uuid.UUID, update: MemoryUpdate) -> AgentMemory:
+    async def update_memory(
+        self,
+        memory_id: uuid.UUID,
+        update: MemoryUpdate,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+        session_id: str | None = None,
+    ) -> AgentMemory:
         """Update mutable fields; identity and ownership never change.
 
-        Re-embedding happens only when ``content`` changed: the point embeds
-        the memory content, so metadata edits do not invalidate the vector.
+        The memory must sit in the asserted context, so another project cannot
+        rewrite it by id. Re-embedding happens only when ``content`` changed: the
+        point embeds the memory content, so metadata edits do not invalidate the
+        vector.
         """
+        _validate_scope(scope, project_id, repository_id, session_id)
         if update.title is not None:
             _validate_title(update.title)
         if update.content is not None:
@@ -239,7 +260,14 @@ class AgentMemoryService:
             _validate_expires_at(update.expires_at)
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
-            row = await _require_memory(session, memory_id)
+            row = await _require_memory(
+                session,
+                memory_id,
+                scope=scope,
+                project_id=project_id,
+                repository_id=repository_id,
+                session_id=session_id,
+            )
             content_changed = update.content is not None and update.content != row.content
             if update.title is not None:
                 row.title = update.title
@@ -262,25 +290,57 @@ class AgentMemoryService:
             await self._sync_memory(row)
         return row
 
-    async def archive_memory(self, memory_id: uuid.UUID) -> AgentMemory:
+    async def archive_memory(
+        self,
+        memory_id: uuid.UUID,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+        session_id: str | None = None,
+    ) -> AgentMemory:
         """Expire a memory now: it leaves retrieval and the vector index.
 
         The PostgreSQL row is kept so its history survives until the TTL sweep
         removes it; the derived Qdrant point is deleted immediately so semantic
         retrieval stops returning it (uuid-qdrant-contract.md §3 delete path).
         """
+        _validate_scope(scope, project_id, repository_id, session_id)
         now = datetime.now(UTC)
         async with self._sessions.begin() as session:
-            row = await _require_memory(session, memory_id)
+            row = await _require_memory(
+                session,
+                memory_id,
+                scope=scope,
+                project_id=project_id,
+                repository_id=repository_id,
+                session_id=session_id,
+            )
             row.expires_at = now
             row.updated_at = now
         await self._delete_points([memory_id])
         return row
 
-    async def delete_memory(self, memory_id: uuid.UUID) -> None:
+    async def delete_memory(
+        self,
+        memory_id: uuid.UUID,
+        *,
+        scope: str,
+        project_id: uuid.UUID | None = None,
+        repository_id: uuid.UUID | None = None,
+        session_id: str | None = None,
+    ) -> None:
         """Remove the PostgreSQL row, then mirror the delete in Qdrant."""
+        _validate_scope(scope, project_id, repository_id, session_id)
         async with self._sessions.begin() as session:
-            row = await _require_memory(session, memory_id)
+            row = await _require_memory(
+                session,
+                memory_id,
+                scope=scope,
+                project_id=project_id,
+                repository_id=repository_id,
+                session_id=session_id,
+            )
             await session.delete(row)
         await self._delete_points([memory_id])
 
@@ -319,27 +379,39 @@ class AgentMemoryService:
         sync = self._sync
         if sync is None or not self._collection or not ids:
             return 0
-        return await sync.delete_records(self._collection, list(ids))
+        summary = await sync.delete_records(self._collection, list(ids))
+        return summary.deleted
 
 
 def _expired(row: AgentMemory, now: datetime) -> bool:
     return row.expires_at is not None and row.expires_at <= now
 
 
-def _row_matches(
+def _context_matches(
     row: AgentMemory,
     *,
-    scope: str | None,
+    scope: str,
     project_id: uuid.UUID | None,
     repository_id: uuid.UUID | None,
     session_id: str | None,
 ) -> bool:
-    return (
-        (scope is None or row.scope == scope)
-        and (project_id is None or row.project_id == project_id)
-        and (repository_id is None or row.repository_id == repository_id)
-        and (session_id is None or row.session_id == session_id)
-    )
+    """Whether the row sits inside the caller's asserted context.
+
+    The scope must match exactly, and every ownership column the caller supplied
+    must match the row's. This is exact for all four scopes because
+    ``ck_agent_memories_scope_ownership`` fixes which ownership columns a scope
+    carries and :func:`_validate_scope` has already required the mandatory ones,
+    so a ``global`` row can never answer a scoped context and a scoped row can
+    never answer another project's. Session scope keeps project and repository
+    optional, which is how a session memory narrows to one project.
+    """
+    if row.scope != scope:
+        return False
+    if project_id is not None and row.project_id != project_id:
+        return False
+    if repository_id is not None and row.repository_id != repository_id:
+        return False
+    return session_id is None or row.session_id == session_id
 
 
 def _validate_scope(
@@ -429,9 +501,24 @@ def _validate_pagination(limit: int, offset: int) -> None:
         raise InvalidMemoryInputError("offset must be non-negative")
 
 
-async def _require_memory(session: AsyncSession, memory_id: uuid.UUID) -> AgentMemory:
+async def _require_memory(
+    session: AsyncSession,
+    memory_id: uuid.UUID,
+    *,
+    scope: str,
+    project_id: uuid.UUID | None,
+    repository_id: uuid.UUID | None,
+    session_id: str | None,
+) -> AgentMemory:
+    """Load one memory, or report it unknown outside the asserted context."""
     row = await session.get(AgentMemory, memory_id)
-    if row is None:
+    if row is None or not _context_matches(
+        row,
+        scope=scope,
+        project_id=project_id,
+        repository_id=repository_id,
+        session_id=session_id,
+    ):
         raise MemoryNotFoundError(memory_id)
     return row
 

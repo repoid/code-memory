@@ -49,6 +49,29 @@ Isolation is defense-in-depth; the database is the last line, never the first.
 - **No implicit cross-project fallback.** If a scoped search returns nothing, the system
   returns nothing. Widening scope requires a second, explicitly scoped call.
 
+#### Caller-asserted context on single-row operations (implemented in CM-02-M2 Step 7)
+
+Row-level operations do not infer ownership from the row id. Each of
+`get_memory`/`update_memory`/`archive_memory`/`delete_memory`,
+`get_source`/`update_source`/`delete_source`, and
+`insert_chunks`/`list_chunks`/`get_chunk` takes a required keyword-only `scope` plus
+optional keyword-only `project_id` / `repository_id` (and `session_id` for memory), and
+the operation only succeeds when the row's ownership columns match that asserted
+context:
+
+- A context is validated before any query. A context that disagrees with its scope
+  (`global` carrying an ownership column, `project` without `project_id`,
+  `repository` without project **and** repository, `session` without `session_id`) is a
+  structured error, not a database constraint violation.
+- Only the columns the caller actually supplied are compared, which is what makes
+  optional session narrowing work: a session memory is found by `session_id` and
+  additionally narrowed when the caller also asserts a project or repository.
+- A row outside the asserted context is reported exactly like an unknown id — no
+  disclosure that it exists under another owner — while the row itself is unchanged.
+- There is no context object and no ambient state: the caller asserts the same context on
+  every operation, and code-artifact services (`CodeChunkService`) already receive
+  `(project_id, repository_id, run_id)` positionally.
+
 ### Layer 2 — Qdrant payload filters
 
 Because collections are shared (ADR-002), isolation in the vector layer is payload-based:
