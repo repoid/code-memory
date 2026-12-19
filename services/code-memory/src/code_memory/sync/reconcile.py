@@ -92,7 +92,7 @@ class QdrantReconciler:
         if record is None:
             return True
         payload_hash = (point.payload or {}).get("content_hash")
-        return payload_hash is not None and payload_hash != record.payload.get("content_hash")
+        return payload_hash is None or payload_hash != record.payload.get("content_hash")
 
     async def _scroll_points(self, collection: str) -> list[qm.Record]:
         points: list[qm.Record] = []

@@ -341,6 +341,52 @@ async def test_reconciler_deletes_stale_point_and_backfills_in_same_run() -> Non
     ]
 
 
+async def test_reconciler_treats_point_without_content_hash_as_stale() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    record = _record()
+    client.scroll.return_value = (
+        [_point(record.id, None)],
+        None,
+    )
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.scanned == 1
+    assert summary.orphans_deleted == 1
+    assert summary.backfilled == 1
+    assert summary.failed == 0
+    selector = client.delete.await_args.kwargs["points_selector"]
+    assert isinstance(selector, qm.PointIdsList)
+    assert selector.points == [str(record.id)]
+    sync_service.sync_records.assert_awaited_once()
+    assert [backfilled.id for backfilled in sync_service.sync_records.await_args.args[1]] == [
+        record.id
+    ]
+
+
+async def test_reconciler_treats_null_content_hash_as_stale() -> None:
+    client = AsyncMock()
+    sync_service = AsyncMock()
+    record = _record()
+    client.scroll.return_value = (
+        [SimpleNamespace(id=str(record.id), payload={"content_hash": None})],
+        None,
+    )
+    sync_service.sync_records.return_value = SyncSummary(synced=1, skipped=0, failed=0)
+    reconciler = QdrantReconciler(client, sync_service, lambda: _async_return([record]))
+
+    summary = await reconciler.run("code_chunks")
+
+    assert summary.orphans_deleted == 1
+    assert summary.backfilled == 1
+    selector = client.delete.await_args.kwargs["points_selector"]
+    assert selector.points == [str(record.id)]
+    sync_service.sync_records.assert_awaited_once()
+
+
 async def test_reconciler_orphan_point_is_deleted_without_backfill() -> None:
     client = AsyncMock()
     sync_service = AsyncMock()

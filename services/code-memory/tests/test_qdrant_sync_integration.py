@@ -150,6 +150,46 @@ async def test_reconciler_repairs_stale_point_against_live_qdrant(
         await _delete_if_present(qdrant_client, name)
 
 
+async def test_reconciler_repairs_point_missing_content_hash_against_live_qdrant(
+    qdrant_client: AsyncQdrantClient,
+) -> None:
+    name = _collection_name("missing-hash")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(qdrant_client, provider)
+    record = _record()
+    try:
+        await _create_collection(qdrant_client, name)
+
+        await qdrant_client.upsert(
+            collection_name=name,
+            points=[
+                PointStruct(
+                    id=str(record.id),
+                    vector=[0.2] * DIMENSIONS,
+                    payload={"id": str(record.id), "scope": "code"},
+                )
+            ],
+        )
+        assert await _point_hashes(qdrant_client, name) == {str(record.id): None}
+
+        reconciler = QdrantReconciler(qdrant_client, service, lambda: _async_return([record]))
+        summary = await reconciler.run(name)
+
+        assert summary.scanned == 1
+        assert summary.orphans_deleted == 1
+        assert summary.backfilled == 1
+        assert summary.failed == 0
+        assert await _point_hashes(qdrant_client, name) == {str(record.id): "a" * 64}
+
+        second = await reconciler.run(name)
+        assert second.scanned == 1
+        assert second.orphans_deleted == 0
+        assert second.backfilled == 0
+        assert second.failed == 0
+    finally:
+        await _delete_if_present(qdrant_client, name)
+
+
 async def test_reconciler_deletes_orphan_without_backfill_against_live_qdrant(
     qdrant_client: AsyncQdrantClient,
 ) -> None:
