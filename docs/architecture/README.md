@@ -33,8 +33,10 @@ strict ownership isolation, and PostgreSQL as the authoritative store backed by 
   `REDIS_URL`, `QDRANT_URL` + API key, three configured Qdrant collections
   (`code_chunks`, `agent_memories`, `documentation_chunks`), embedding model at a fixed
   **1024** dimensions (`REQUIRED_EMBEDDING_DIMENSIONS`).
-- **Persistence code today** (`database/postgres.py`): an async `AsyncEngine` with
-  connectivity `check()` only — **no models, no tables, no migrations exist yet.**
+- **Persistence code today**: Alembic scaffolding and the `0001_baseline` migration
+  create all eight tables; typed SQLAlchemy 2.x models live in `database/`-adjacent
+  `db_models/`; registry services (Step 4) implement project/repository/branch CRUD.
+  `database/postgres.py` remains the async `AsyncEngine` with connectivity `check()`.
 - **Constraints reaffirmed**: no Oracle; no per-project Qdrant collections; no auto-migration
   at service startup; PostgreSQL is the only source of truth.
 

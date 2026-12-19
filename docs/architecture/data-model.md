@@ -1,7 +1,8 @@
 # Data Model Specification (CM-02-M1)
 
-PostgreSQL 19, dialect: PostgreSQL. SQLAlchemy 2.x typed models will be introduced in
-CM-02-M2; this document is the contract they must implement.
+PostgreSQL 19, dialect: PostgreSQL. SQLAlchemy 2.x typed models are implemented in
+CM-02-M2 Step 3 (`services/code-memory/src/code_memory/db_models/`) and match the
+`0001_baseline` migration; this document remains the contract they implement.
 
 ## Global conventions
 
