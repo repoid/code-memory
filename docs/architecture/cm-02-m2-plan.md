@@ -1,6 +1,6 @@
 # CM-02-M2 Proposed Implementation Breakdown
 
-Implements the CM-02-M1 design. **Steps 1–4 implemented; Steps 5–8 not started.**
+Implements the CM-02-M1 design. **Steps 1–6 implemented; Steps 7–8 not started.**
 Ordered so each step is independently reviewable and testable.
 
 ## Step 1 — Alembic scaffolding (implemented)
@@ -105,7 +105,7 @@ Ordered so each step is independently reviewable and testable.
   - local-only cases (marker-present idempotent reuse, marker-missing, fail-closed on
     unknown marker key) — only once OQ-9 is approved, kept separate from the above.
 
-## Step 5 — Indexing-run and chunk persistence
+## Step 5 — Indexing-run and chunk persistence (implemented)
 
 - `indexing_runs` lifecycle transitions with the partial-unique active-run guard;
   `code_chunks` batch insert with `ordinal`, `content_hash`, and provenance columns that
@@ -114,7 +114,7 @@ Ordered so each step is independently reviewable and testable.
 - Repository-scope isolation tests: chunks of repo A never returned for repo B queries;
   inserts violating any leg of the run composite FK are rejected.
 
-## Step 6 — Qdrant collection bootstrap + sync primitives
+## Step 6 — Qdrant collection bootstrap + sync primitives (implemented)
 
 - Idempotent create-if-missing for the three collections: 1024 dims, Cosine distance,
   payload indices on scope fields (OQ-8 default: service-owned; degrade readiness if
