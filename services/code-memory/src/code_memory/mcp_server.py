@@ -27,7 +27,7 @@ from code_memory.registry import (
     RepositoryRegistryService,
 )
 from code_memory.retrieval import SearchError, SemanticSearchService
-from code_memory.retrieval.search import DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT
+from code_memory.retrieval.search import DEFAULT_SEARCH_LIMIT
 from code_memory.sync import QdrantSyncService
 
 logger = logging.getLogger(__name__)
@@ -297,10 +297,13 @@ def create_app(settings: Settings) -> FastMCP:
     ) -> dict[str, Any]:
         """Index one repository checkout into PostgreSQL and the shared vector index.
 
-        Uses the checkout's current HEAD; ``branch`` overrides the branch name that
-        the run is recorded against. Chunks are committed before their vectors, so a
-        sync failure leaves the run ``failed`` with the committed rows intact for
-        reconciliation. Skipped files and sync failures are reported, never silent.
+        Records the checkout's current HEAD; ``branch`` must be the branch the
+        checkout is on, otherwise the run fails with ``branch_mismatch_error``
+        before anything is created. A detached HEAD is rejected: indexing
+        always records a named branch. Chunks are
+        committed before their vectors, so a sync failure leaves the run ``failed``
+        with the committed rows intact for reconciliation. Skipped files, sync
+        failures and any truncation are reported, never silent.
         """
         try:
             engine = _require_engine()
@@ -336,7 +339,10 @@ def create_app(settings: Settings) -> FastMCP:
 
         Results are ranked by Qdrant and resolved through PostgreSQL, so a hit always
         carries its authoritative file path, line range, branch, commit and snippet.
-        Optional ``repository_id`` and ``branch`` narrow the scope.
+        Optional ``repository_id`` and ``branch`` narrow the scope; PostgreSQL
+        rechecks the scope and drops anything outside it. ``limit`` is validated by
+        the search service and rejected as ``invalid_search_limit_error`` when out of
+        range rather than silently clamped.
         """
         try:
             engine = _require_engine()
@@ -352,7 +358,7 @@ def create_app(settings: Settings) -> FastMCP:
                 query,
                 repository_id=_parse_uuid(repository_id) if repository_id else None,
                 branch=branch,
-                limit=min(limit, MAX_SEARCH_LIMIT),
+                limit=limit,
             )
             return {"status": "ok", "search": outcome.as_dict()}
         except Exception as exc:  # noqa: BLE001 - structured, secret-free response

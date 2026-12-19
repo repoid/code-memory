@@ -9,14 +9,21 @@ import asyncio
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from code_memory.db_models.registry import CodeChunk, IndexingRun, Project, Repository
+from code_memory.db_models.registry import (
+    CodeChunk,
+    IndexingRun,
+    Project,
+    Repository,
+    RepositoryBranch,
+)
 from code_memory.indexing import (
+    BranchMismatchError,
     LocalPathUnavailableError,
     UnsupportedBranchError,
 )
@@ -46,6 +53,7 @@ class FakeSync:
     def __init__(self, fail: bool = False) -> None:
         self.records: list[VectorRecord] = []
         self.calls: list[str] = []
+        self.record_counts: list[int] = []
         self._fail = fail
 
     async def sync_records(
@@ -56,6 +64,7 @@ class FakeSync:
         skip_existing: bool = False,
     ) -> SyncSummary:
         self.calls.append(collection)
+        self.record_counts.append(len(records))
         self.records.extend(records)
         if self._fail:
             return SyncSummary(
@@ -125,6 +134,7 @@ def _indexer(
     workspace_root: str,
     *,
     batch_size: int = 8,
+    chunk_lines: int = DEFAULT_CHUNK_LINES,
 ) -> RepositoryIndexer:
     return RepositoryIndexer(
         engine,
@@ -132,6 +142,7 @@ def _indexer(
         collection="code_chunks",
         workspace_root=workspace_root,
         batch_size=batch_size,
+        chunk_lines=chunk_lines,
     )
 
 
@@ -181,24 +192,81 @@ def test_discovery_reports_truncation(tmp_path: Path) -> None:
     assert len(result.files) == 2
 
 
+def test_discovery_rejects_symlinked_files(tmp_path: Path) -> None:
+    (tmp_path / "real.py").write_text("x = 1\n", encoding="utf-8")
+    outside = tmp_path.parent / "outside.py"
+    outside.write_text("y = 2\n", encoding="utf-8")
+    (tmp_path / "link.py").symlink_to(outside)
+
+    result = discover_files(tmp_path)
+
+    assert [item.path for item in result.files] == ["real.py"]
+    assert [(item.path, item.reason) for item in result.skipped] == [("link.py", "symlink")]
+
+
+def test_discovery_rejects_broken_symlinks(tmp_path: Path) -> None:
+    (tmp_path / "broken.py").symlink_to(tmp_path / "missing.py")
+
+    result = discover_files(tmp_path)
+
+    assert result.files == ()
+    assert [(item.path, item.reason) for item in result.skipped] == [("broken.py", "symlink")]
+
+
+def test_discovery_does_not_descend_into_symlinked_directories(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside-dir"
+    outside.mkdir()
+    (outside / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "link").symlink_to(outside, target_is_directory=True)
+
+    result = discover_files(tmp_path)
+
+    assert result.files == ()
+
+
 def test_chunker_produces_non_overlapping_windows() -> None:
     content = "\n".join(f"line {index}" for index in range(1, DEFAULT_CHUNK_LINES * 2 + 1))
 
-    drafts = chunk_file(content, file_path="src/app.py", language="python", chunk_lines=80)
+    result = chunk_file(content, file_path="src/app.py", language="python", chunk_lines=80)
 
-    assert [draft.start_line for draft in drafts] == [1, 81]
-    assert [draft.end_line for draft in drafts] == [80, 160]
-    assert drafts[0].content.startswith("line 1")
-    assert embed_text(drafts[0]).startswith("src/app.py:1-80\n")
+    assert result.truncated is False
+    assert [draft.start_line for draft in result.drafts] == [1, 81]
+    assert [draft.end_line for draft in result.drafts] == [80, 160]
+    assert result.drafts[0].content.startswith("line 1")
+    assert embed_text(result.drafts[0]).startswith("src/app.py:1-80\n")
 
 
 def test_chunker_skips_whitespace_only_and_caps_output() -> None:
     content = "\n" * 20 + "real\n" + "\n" * 400
 
-    drafts = chunk_file(content, file_path="src/app.py", language="python", chunk_lines=80)
+    result = chunk_file(content, file_path="src/app.py", language="python", chunk_lines=80)
 
-    assert len(drafts) == 1
-    assert drafts[0].content.strip() == "real"
+    assert result.truncated is False
+    assert len(result.drafts) == 1
+    assert result.drafts[0].content.strip() == "real"
+
+
+def test_chunker_reports_truncation_when_capped() -> None:
+    content = "\n".join(f"line {index}" for index in range(1, 11))
+
+    result = chunk_file(
+        content, file_path="src/app.py", language="python", chunk_lines=2, max_chunks=4
+    )
+
+    assert result.truncated is True
+    assert len(result.drafts) == 4
+    assert result.drafts[-1].end_line == 8
+
+
+def test_chunker_is_not_truncated_when_cap_matches_content() -> None:
+    content = "\n".join(f"line {index}" for index in range(1, 5))
+
+    result = chunk_file(
+        content, file_path="src/app.py", language="python", chunk_lines=2, max_chunks=2
+    )
+
+    assert result.truncated is False
+    assert len(result.drafts) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -257,16 +325,43 @@ async def test_explicit_branch_is_recorded_with_current_head(
     project, repository = await _register_with_local_path(db_engine, checkout)
 
     result = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(
-        project.id, repository.id, branch="feature/index"
+        project.id, repository.id, branch="main"
     )
 
-    assert result.branch == "feature/index"
+    assert result.branch == "main"
     assert result.commit_sha == head
 
     branches = BranchRegistryService(db_engine)
     listed = await branches.list_branches(project.id, repository.id)
-    assert [branch.branch_name for branch in listed] == ["feature/index"]
+    assert [branch.branch_name for branch in listed] == ["main"]
     assert listed[0].head_commit_sha == head
+
+
+async def test_branch_mismatch_creates_no_run_and_no_chunks(
+    db_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    await _make_repo(checkout, {"src/app.py": "x = 1\n"})
+    project, repository = await _register_with_local_path(db_engine, checkout)
+
+    with pytest.raises(BranchMismatchError) as error:
+        await _indexer(db_engine, FakeSync(), str(tmp_path)).index(
+            project.id, repository.id, branch="feature/index"
+        )
+
+    assert error.value.requested == "feature/index"
+    assert error.value.current == "main"
+    assert error.value.code == "branch_mismatch"
+
+    async with _sessions(db_engine)() as session:
+        runs = list((await session.execute(select(IndexingRun))).scalars())
+        chunks = list((await session.execute(select(CodeChunk))).scalars())
+        branches = list((await session.execute(select(RepositoryBranch))).scalars())
+
+    assert runs == []
+    assert chunks == []
+    assert branches == []
 
 
 async def test_sync_failure_marks_run_failed_and_keeps_chunks(
@@ -333,6 +428,69 @@ async def test_batch_size_splits_sync_calls(db_engine: AsyncEngine, tmp_path: Pa
     assert len(sync.calls) == 2
 
 
+async def test_batch_boundary_splits_within_one_file(
+    db_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    content = "\n".join(f"line {index}" for index in range(1, 21))
+    await _make_repo(checkout, {"src/big.py": content})
+    project, repository = await _register_with_local_path(db_engine, checkout)
+    sync = FakeSync()
+
+    result = await _indexer(db_engine, sync, str(tmp_path), batch_size=3, chunk_lines=2).index(
+        project.id, repository.id
+    )
+
+    assert result.run_status == "succeeded"
+    assert result.files_indexed == 1
+    assert result.chunks_persisted == 10
+    assert result.vectors_synced == 10
+    assert sync.record_counts == [3, 3, 3, 1]
+
+    async with _sessions(db_engine)() as session:
+        chunks = list(
+            (await session.execute(select(CodeChunk).order_by(CodeChunk.ordinal))).scalars()
+        )
+
+    assert [chunk.ordinal for chunk in chunks] == list(range(10))
+    assert all(chunk.file_path == "src/big.py" for chunk in chunks)
+
+
+async def test_chunk_cap_truncation_marks_run_failed(
+    db_engine: AsyncEngine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    content = "\n".join(f"line {index}" for index in range(1, 21))
+    await _make_repo(checkout, {"src/big.py": content})
+    project, repository = await _register_with_local_path(db_engine, checkout)
+
+    import code_memory.indexing.repository_indexer as module
+
+    def capped(content: str, **kwargs: Any) -> Any:
+        kwargs.pop("chunk_lines", None)
+        kwargs.pop("max_chunks", None)
+        return chunk_file(content, chunk_lines=2, max_chunks=4, **kwargs)
+
+    monkeypatch.setattr(module, "chunk_file", capped)
+
+    result = await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+
+    assert result.run_status == "failed"
+    assert result.truncated is True
+    assert result.files_indexed == 1
+    assert result.chunks_persisted == 4
+    assert result.failures == ()
+
+    async with _sessions(db_engine)() as session:
+        run = list((await session.execute(select(IndexingRun))).scalars())
+
+    assert run[0].status == "failed"
+    assert run[0].error_message is not None
+    assert "per-file chunk limit" in run[0].error_message
+
+
 async def test_missing_local_path_is_structured(
     db_engine: AsyncEngine, indexed: tuple[Project, Repository]
 ) -> None:
@@ -353,3 +511,18 @@ async def test_detached_head_requires_explicit_branch(
 
     with pytest.raises(UnsupportedBranchError):
         await _indexer(db_engine, FakeSync(), str(tmp_path)).index(project.id, repository.id)
+
+
+async def test_detached_head_with_explicit_branch_is_structured(
+    db_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    await _make_repo(checkout, {"src/app.py": "x = 1\n"})
+    await _git_async(checkout, "checkout", "--detach", "HEAD")
+    project, repository = await _register_with_local_path(db_engine, checkout)
+
+    with pytest.raises(UnsupportedBranchError):
+        await _indexer(db_engine, FakeSync(), str(tmp_path)).index(
+            project.id, repository.id, branch="main"
+        )

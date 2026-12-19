@@ -67,24 +67,32 @@ nothing is selected implicitly.
     same remote twice in one project is idempotent, across projects it
     conflicts.
 4. `repository_index` — `{ "project_id": "<uuid>", "repository_id": "<uuid>",
-    "branch": "main" }` (branch optional; defaults to the checkout's branch).
-    Discovers text files, chunks them (80-line windows), persists chunks to
-    PostgreSQL, embeds them, and upserts vectors into Qdrant. Returns
-    `{ "status": "ok", "index": { ... } }` carrying `run_status`
-    (`succeeded` / `failed`), `files_discovered`, `files_indexed`,
-    `files_skipped`, `chunks_persisted`, `vectors_synced`, `truncated`,
-    `skipped_reasons`, `failures` and `failures_total`. Chunks are committed
-    before their vectors, so a sync failure leaves the run `failed` with the
-    committed rows intact for reconciliation; a run is only `succeeded` when
-    every chunk was both persisted and vector-synced. At most one run may be
-    active per repository and branch: calling again while one runs fails with
-    `active_run_exists`.
+   "branch": "main" }` (branch optional; defaults to the checkout's branch).
+   The recorded branch is the checkout's current branch: an explicit `branch`
+   that differs from it fails with `branch_mismatch_error` before any run or
+   chunk is created, and a detached HEAD cannot be indexed under a named
+   branch. Discovers text files, chunks them (80-line windows), persists
+   chunks to PostgreSQL, embeds them, and upserts vectors into Qdrant.
+   Returns `{ "status": "ok", "index": { ... } }` carrying `run_status`
+   (`succeeded` / `failed`), `files_discovered`, `files_indexed`,
+   `files_skipped`, `chunks_persisted`, `vectors_synced`, `truncated`,
+   `skipped_reasons`, `failures` and `failures_total`. Chunks are committed
+   before their vectors, so a sync failure leaves the run `failed` with the
+   committed rows intact for reconciliation; a run is only `succeeded` when
+   every chunk was both persisted and vector-synced and nothing was
+   truncated — a file exceeding the per-file chunk cap, or discovery hitting
+   its max-files limit, also fails the run and sets `truncated`. At most one
+   run may be active per repository and branch: calling again while one runs
+   fails with `active_run_exists`.
 5. `code_search` — `{ "project_id": "<uuid>", "query": "how is auth handled",
    "repository_id": "<optional uuid>", "branch": "<optional>", "limit": 10 }`
    returns ranked snippets with `file_path`, `start_line`, `end_line`,
-   `language`, `score`, `commit_sha` and the snippet text. Results are
-   resolved in PostgreSQL by the chunk ids Qdrant ranked, so ownership
-   (project/repository/branch) is always enforced.
+   `language`, `score`, `commit_sha` and the snippet text. `limit` must be
+   between 1 and 50; an out-of-range value is rejected as
+   `invalid_search_limit_error` rather than clamped. Results are resolved in
+   PostgreSQL by the chunk ids Qdrant ranked, so ownership
+   (project/repository/branch) is always rechecked and a point outside the
+   requested scope is dropped (`stale_dropped`) instead of served.
 
 ## Tool inventory
 
@@ -113,8 +121,8 @@ exception is logged with its type and reported as
 connection strings and credentials never reach the client.
 
 Declared codes: `repository_identity_conflict`, `active_run_exists`,
-`chunk_conflict`. Codes derived from the error class name include
-`tool_input_error`, `application_not_ready_error`,
+`chunk_conflict`, `branch_mismatch`. Codes derived from the error class name
+include `tool_input_error`, `application_not_ready_error`,
 `schema_incompatible_error`, `project_not_found_error`,
 `project_slug_conflict_error`, `invalid_registry_input_error`,
 `invalid_canonical_key_error`, `invalid_local_path_error`,
@@ -136,3 +144,9 @@ Declared codes: `repository_identity_conflict`, `active_run_exists`,
   collection.
 - No background job framework: a failed run stays terminal and can be
   retried by calling `repository_index` again.
+- Re-indexing is additive: a new run creates new chunk rows and new Qdrant
+  points for the same branch, while rows and points from earlier runs remain
+  as historical snapshots (no automatic archival or pruning). Until older
+  points are removed, `code_search` can return chunks from a previous run of
+  the same branch alongside the current ones; the newest run is not filtered
+  in, and old rows are retained for auditability.

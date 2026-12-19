@@ -38,6 +38,21 @@ class UnsupportedBranchError(IndexingError):
         self.reason = reason
 
 
+class BranchMismatchError(IndexingError):
+    """The requested branch disagrees with the checkout's current branch.
+
+    Both names are branch identifiers only: no remote URL, credential or driver
+    text is carried, so the message stays safe to return to a caller.
+    """
+
+    code = "branch_mismatch"
+
+    def __init__(self, requested: str, current: str) -> None:
+        super().__init__(f"requested branch does not match checkout: {requested} != {current}")
+        self.requested = requested
+        self.current = current
+
+
 class InvalidRunInputError(IndexingError):
     """An indexing-run input violates a field-level limit or format."""
 

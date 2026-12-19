@@ -29,6 +29,19 @@ class CodeChunkDraft:
     content: str
 
 
+@dataclass(frozen=True, slots=True)
+class ChunkingResult:
+    """Chunking outcome: the produced drafts plus whether the cap truncated them.
+
+    ``truncated`` is True when ``max_chunks`` stopped the split while non-blank
+    lines remained, so a caller can report an incomplete file instead of silently
+    losing its tail.
+    """
+
+    drafts: list[CodeChunkDraft]
+    truncated: bool
+
+
 def chunk_file(
     content: str,
     *,
@@ -36,19 +49,22 @@ def chunk_file(
     language: str,
     chunk_lines: int = DEFAULT_CHUNK_LINES,
     max_chunks: int = MAX_CHUNKS_PER_FILE,
-) -> list[CodeChunkDraft]:
+) -> ChunkingResult:
     """Split ``content`` into non-overlapping line windows of at most ``chunk_lines``.
 
     A window that contains only whitespace produces no chunk, so a file with
     trailing blank lines never yields an empty block. ``max_chunks`` caps the
-    result so a pathological file cannot dominate one batch.
+    result so a pathological file cannot dominate one batch, and the cap is
+    reported through ``ChunkingResult.truncated`` rather than dropped silently.
     """
     if chunk_lines < 1:
         raise ValueError("chunk_lines must be positive")
     lines = content.splitlines()
     drafts: list[CodeChunkDraft] = []
+    truncated = False
     for start in range(0, len(lines), chunk_lines):
         if len(drafts) >= max_chunks:
+            truncated = any(line.strip() for line in lines[start:])
             break
         block = lines[start : start + chunk_lines]
         if not any(line.strip() for line in block):
@@ -62,7 +78,7 @@ def chunk_file(
                 content="\n".join(block),
             )
         )
-    return drafts
+    return ChunkingResult(drafts=drafts, truncated=truncated)
 
 
 def embed_text(draft: CodeChunkDraft) -> str:

@@ -123,7 +123,7 @@ class SemanticSearchService:
 
         vector = await self._query_vector(query)
         points = await self._query_points(vector, project_id, repository_id, branch_ids, limit)
-        hits, stale_dropped = await self._resolve(points, project_id)
+        hits, stale_dropped = await self._resolve(points, project_id, repository_id, branch_ids)
         return SearchOutcome(hits=hits, stale_dropped=stale_dropped)
 
     async def _query_vector(self, query: str) -> list[float]:
@@ -169,12 +169,28 @@ class SemanticSearchService:
         return list(response.points)
 
     async def _resolve(
-        self, points: list[qm.ScoredPoint], project_id: uuid.UUID
+        self,
+        points: list[qm.ScoredPoint],
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID | None,
+        branch_ids: list[uuid.UUID],
     ) -> tuple[tuple[SearchHit, ...], int]:
+        """Resolve every point through PostgreSQL, rechecking the full scope.
+
+        PostgreSQL is the tie-breaker: a point whose row is missing, belongs to
+        another project, to another repository, or to a branch outside the
+        requested scope is dropped rather than served, so a stale or out-of-scope
+        vector can never become a hit. Ranking order is preserved.
+        """
         if not points:
             return (), 0
         ordered = [uuid.UUID(str(point.id)) for point in points]
         scores = {uuid.UUID(str(point.id)): float(point.score or 0.0) for point in points}
+        conditions = [CodeChunk.id.in_(ordered), Repository.project_id == project_id]
+        if repository_id is not None:
+            conditions.append(CodeChunk.repository_id == repository_id)
+        if branch_ids:
+            conditions.append(CodeChunk.branch_id.in_(branch_ids))
         async with self._sessions() as session:
             result = await session.execute(
                 select(CodeChunk, Repository.name, RepositoryBranch.branch_name)
@@ -184,7 +200,7 @@ class SemanticSearchService:
                     (RepositoryBranch.repository_id == CodeChunk.repository_id)
                     & (RepositoryBranch.id == CodeChunk.branch_id),
                 )
-                .where(CodeChunk.id.in_(ordered), Repository.project_id == project_id)
+                .where(*conditions)
             )
             rows = list(result.all())
 

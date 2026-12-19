@@ -31,10 +31,13 @@ from code_memory.indexing.chunker import (
 from code_memory.indexing.chunks import ChunkInput, CodeChunkService
 from code_memory.indexing.discovery import (
     DEFAULT_MAX_FILE_BYTES,
+    REASON_OUTSIDE_ROOT,
     discover_files,
+    is_within_root,
     read_text,
 )
 from code_memory.indexing.errors import (
+    BranchMismatchError,
     GitRepositoryError,
     LocalPathUnavailableError,
     UnsupportedBranchError,
@@ -63,6 +66,8 @@ class _CheckoutOutcome:
     chunks_persisted: int
     vectors_synced: int
     truncated: bool
+    truncated_files: int
+    discovery_truncated: bool
     skipped_reasons: Counter[str]
     failures: list[IndexFailure]
 
@@ -172,7 +177,7 @@ class RepositoryIndexer:
         repository = await repositories.get_repository(project_id, repository_id)
         root = self._checkout_root(repository.local_path)
         commit_sha = await self._head_commit(root)
-        branch_name = branch if branch is not None else await self._current_branch(root)
+        branch_name = await self._resolve_branch_name(root, branch)
         branch_row = await self._resolve_branch(project_id, repository_id, branch_name, commit_sha)
 
         runs = IndexingRunService(self._engine)
@@ -187,7 +192,7 @@ class RepositoryIndexer:
 
         failures = list(outcome.failures)
         sync_failures = sum(1 for failure in failures if failure.scope == "sync")
-        if not failures:
+        if not failures and not outcome.truncated:
             status = "succeeded"
             await runs.succeed_run(
                 project_id,
@@ -203,7 +208,7 @@ class RepositoryIndexer:
                 project_id,
                 repository_id,
                 run.id,
-                error_message=_failure_summary(len(failures), sync_failures),
+                error_message=_incomplete_summary(outcome, len(failures), sync_failures),
             )
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -243,25 +248,34 @@ class RepositoryIndexer:
         files_indexed = 0
         chunks_persisted = 0
         vectors_synced = 0
+        truncated_files = 0
 
         for item in discovery.files:
-            content = read_text(root / item.path)
+            target = root / item.path
+            if not is_within_root(root, target):
+                failures.append(
+                    IndexFailure(scope="file", reason=REASON_OUTSIDE_ROOT, path=item.path)
+                )
+                continue
+            content = read_text(target)
             if content is None:
                 failures.append(
                     IndexFailure(scope="file", reason=REASON_UNREADABLE, path=item.path)
                 )
                 continue
-            drafts = chunk_file(
+            result = chunk_file(
                 content,
                 file_path=item.path,
                 language=item.language,
                 chunk_lines=self._chunk_lines,
             )
-            if not drafts:
+            if not result.drafts:
                 skipped_reasons[REASON_NO_INDEXABLE_CONTENT] += 1
                 continue
+            if result.truncated:
+                truncated_files += 1
             files_indexed += 1
-            for draft in drafts:
+            for draft in result.drafts:
                 pending.append(
                     (
                         ChunkInput(
@@ -278,14 +292,14 @@ class RepositoryIndexer:
                     )
                 )
                 ordinal += 1
-            if len(pending) >= self._batch_size:
-                persisted, synced, batch_failures = await self._flush(
-                    chunks, project_id, repository_id, run_id, pending
-                )
-                chunks_persisted += persisted
-                vectors_synced += synced
-                failures.extend(batch_failures)
-                pending = []
+                if len(pending) >= self._batch_size:
+                    persisted, synced, batch_failures = await self._flush(
+                        chunks, project_id, repository_id, run_id, pending
+                    )
+                    chunks_persisted += persisted
+                    vectors_synced += synced
+                    failures.extend(batch_failures)
+                    pending = []
 
         if pending:
             persisted, synced, batch_failures = await self._flush(
@@ -300,7 +314,9 @@ class RepositoryIndexer:
             files_indexed=files_indexed,
             chunks_persisted=chunks_persisted,
             vectors_synced=vectors_synced,
-            truncated=discovery.truncated,
+            truncated=discovery.truncated or truncated_files > 0,
+            truncated_files=truncated_files,
+            discovery_truncated=discovery.truncated,
             skipped_reasons=skipped_reasons,
             failures=failures,
         )
@@ -381,11 +397,26 @@ class RepositoryIndexer:
         return await _run_git(root, "rev-parse", "HEAD")
 
     @staticmethod
-    async def _current_branch(root: Path) -> str:
-        name = await _run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
-        if not name or name == "HEAD":
-            raise UnsupportedBranchError("detached HEAD requires an explicit branch")
-        return name
+    async def _resolve_branch_name(root: Path, requested: str | None) -> str:
+        """Validate ``requested`` against the checkout, returning the recorded name.
+
+        Provenance is decided before any run is created: a detached HEAD cannot
+        carry a named branch, and a named branch must be the checkout's current
+        branch. Only branch names travel in the error, never a remote URL.
+        """
+        current = await _run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
+        detached = not current or current == "HEAD"
+        if requested is None:
+            if detached:
+                raise UnsupportedBranchError("detached HEAD requires an explicit branch")
+            return current
+        if detached:
+            raise UnsupportedBranchError(
+                f"detached HEAD cannot be indexed under branch: {requested}"
+            )
+        if current != requested:
+            raise BranchMismatchError(requested=requested, current=current)
+        return current
 
     async def _fail_best_effort(
         self, project_id: uuid.UUID, repository_id: uuid.UUID, run_id: uuid.UUID
@@ -424,10 +455,18 @@ def _content_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _failure_summary(total: int, sync_failures: int) -> str:
+def _incomplete_summary(outcome: _CheckoutOutcome, total: int, sync_failures: int) -> str:
+    """Build a credential-free reason for a failed run, naming every gap."""
+    parts: list[str] = []
+    if outcome.discovery_truncated:
+        parts.append("discovery truncated at the max-files limit")
+    if outcome.truncated_files:
+        parts.append(f"{outcome.truncated_files} file(s) exceeded the per-file chunk limit")
+    if total:
+        parts.append(f"{total} failure(s)")
     if sync_failures:
-        return f"indexing completed with {total} failure(s); {sync_failures} vector sync failure(s)"
-    return f"indexing completed with {total} failure(s)"
+        parts.append(f"{sync_failures} vector sync failure(s)")
+    return "indexing incomplete: " + "; ".join(parts)
 
 
 def _bounded(failures: list[IndexFailure], limit: int) -> tuple[IndexFailure, ...]:

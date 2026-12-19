@@ -213,6 +213,88 @@ async def test_chunk_of_another_project_is_not_served(db_engine: AsyncEngine) ->
     assert all(hit.repository_id == str(second_repository.id) for hit in outcome.hits)
 
 
+async def _add_repository(
+    engine: AsyncEngine, project: Project, slug: str
+) -> tuple[Repository, list[uuid.UUID]]:
+    """Register a second repository of ``project`` with one chunk; returns ids."""
+    repositories = RepositoryRegistryService(engine)
+    repository = await repositories.register_repository(
+        project.id, f"https://github.com/example/{slug}.git", name=slug
+    )
+    branch = await BranchRegistryService(engine).create_branch(
+        project.id, repository.id, branch_name="main", head_commit_sha=SHA
+    )
+    runs = IndexingRunService(engine)
+    run = await runs.create_run(project.id, repository.id, branch.id, SHA)
+    await runs.start_run(project.id, repository.id, run.id)
+    created = await CodeChunkService(engine).insert_chunks(
+        project.id,
+        repository.id,
+        run.id,
+        [
+            ChunkInput(
+                ordinal=0,
+                file_path="src/other.py",
+                chunk_kind="file",
+                start_line=1,
+                end_line=1,
+                content="def other():\n    return 0\n",
+                language="python",
+            )
+        ],
+    )
+    return repository, [chunk.id for chunk in created]
+
+
+async def test_chunk_of_another_repository_is_not_served(db_engine: AsyncEngine) -> None:
+    project, repository, first_chunks = await _indexed(db_engine, "alpha")
+    _other_repository, other_chunks = await _add_repository(db_engine, project, "beta")
+
+    client = FakeQdrantClient([_point(other_chunks[0]), _point(first_chunks[0])])
+    outcome = await _service(db_engine, client).search(
+        project.id, "query", repository_id=repository.id
+    )
+
+    assert [hit.chunk_id for hit in outcome.hits] == [str(first_chunks[0])]
+    assert outcome.stale_dropped == 1
+    assert outcome.hits[0].repository_id == str(repository.id)
+
+
+async def test_chunk_of_another_branch_is_not_served(db_engine: AsyncEngine) -> None:
+    project, repository, first_chunks = await _indexed(db_engine, "alpha")
+    dev = await BranchRegistryService(db_engine).create_branch(
+        project.id, repository.id, branch_name="dev", head_commit_sha=SHA
+    )
+    runs = IndexingRunService(db_engine)
+    run = await runs.create_run(project.id, repository.id, dev.id, SHA)
+    await runs.start_run(project.id, repository.id, run.id)
+    created = await CodeChunkService(db_engine).insert_chunks(
+        project.id,
+        repository.id,
+        run.id,
+        [
+            ChunkInput(
+                ordinal=0,
+                file_path="src/dev.py",
+                chunk_kind="file",
+                start_line=1,
+                end_line=1,
+                content="def dev_only():\n    return 0\n",
+                language="python",
+            )
+        ],
+    )
+
+    client = FakeQdrantClient([_point(created[0].id), _point(first_chunks[0])])
+    outcome = await _service(db_engine, client).search(
+        project.id, "query", repository_id=repository.id, branch="main"
+    )
+
+    assert [hit.chunk_id for hit in outcome.hits] == [str(first_chunks[0])]
+    assert outcome.stale_dropped == 1
+    assert outcome.hits[0].branch == "main"
+
+
 async def test_unknown_project_is_structured(db_engine: AsyncEngine) -> None:
     with pytest.raises(ProjectNotFoundError):
         await _service(db_engine, FakeQdrantClient()).search(uuid.uuid7(), "query")

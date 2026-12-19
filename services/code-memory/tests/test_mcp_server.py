@@ -584,6 +584,8 @@ async def test_code_search_tool_scopes_and_validates() -> None:
             }
             if not query.strip():
                 raise InvalidSearchQueryError("query must not be empty")
+            if limit < 1 or limit > MAX_SEARCH_LIMIT:
+                raise InvalidSearchLimitError(f"limit must be between 1 and {MAX_SEARCH_LIMIT}")
             return SimpleNamespace(as_dict=lambda: {"hits": [], "stale_dropped": 0})
 
     stack = _patch_app(application)
@@ -602,14 +604,28 @@ async def test_code_search_tool_scopes_and_validates() -> None:
                     "limit": 999,
                 },
             )
-            assert scoped["status"] == "ok"
+            assert scoped["status"] == "error"
+            assert scoped["error_code"] == "invalid_search_limit_error"
             assert captured["collection"] == settings.qdrant_code_collection
+
+            accepted = await _call(
+                client,
+                "code_search",
+                {
+                    "project_id": str(_PROJECT_ID),
+                    "query": "how does authentication work",
+                    "repository_id": str(_REPOSITORY_ID),
+                    "branch": "main",
+                    "limit": 10,
+                },
+            )
+            assert accepted["status"] == "ok"
             assert captured["search"] == {
                 "project_id": _PROJECT_ID,
                 "query": "how does authentication work",
                 "repository_id": _REPOSITORY_ID,
                 "branch": "main",
-                "limit": MAX_SEARCH_LIMIT,
+                "limit": 10,
             }
 
             empty = await _call(

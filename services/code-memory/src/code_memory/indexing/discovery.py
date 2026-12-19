@@ -73,6 +73,8 @@ REASON_TOO_LARGE = "too_large"
 REASON_BINARY = "binary"
 REASON_EMPTY = "empty"
 REASON_NOT_A_FILE = "not_a_file"
+REASON_SYMLINK = "symlink"
+REASON_OUTSIDE_ROOT = "outside_root"
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +118,10 @@ def discover_files(
 
     Excluded directories are pruned, so their contents are never visited and are
     not individually reported. Every other file is either returned or carries a
-    reason; returned files are sorted by relative POSIX path.
+    reason; returned files are sorted by relative POSIX path. Symlinked files are
+    rejected rather than followed, and every accepted file is verified to resolve
+    inside the resolved ``root`` before it is read, so a checkout can never leak
+    into a sibling directory through a link or a mid-walk replacement.
     """
     files: list[DiscoveredFile] = []
     skipped: list[SkippedFile] = []
@@ -135,8 +140,14 @@ def discover_files(
                 break
             path = Path(directory) / name
             relative = _relative(root, path)
+            if path.is_symlink():
+                skipped.append(SkippedFile(relative, REASON_SYMLINK))
+                continue
             if not path.is_file():
                 skipped.append(SkippedFile(relative, REASON_NOT_A_FILE))
+                continue
+            if not is_within_root(root, path):
+                skipped.append(SkippedFile(relative, REASON_OUTSIDE_ROOT))
                 continue
             language = LANGUAGE_BY_EXTENSION.get(path.suffix.lower())
             if language is None:
@@ -180,6 +191,21 @@ def _is_excluded_directory(name: str) -> bool:
 
 def _relative(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def is_within_root(root: Path, path: Path) -> bool:
+    """Return whether ``path`` resolves inside the resolved ``root``.
+
+    Resolving both ends defends against a link or a mid-walk replacement that
+    would otherwise carry a read outside the checkout. An unreadable path counts
+    as outside, so the worst case is a reported skip, never a leak.
+    """
+    try:
+        resolved_root = root.resolve()
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved.is_relative_to(resolved_root)
 
 
 def _is_binary(path: Path) -> bool:
