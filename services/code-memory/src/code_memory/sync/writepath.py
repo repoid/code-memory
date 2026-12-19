@@ -158,7 +158,10 @@ class QdrantSyncService:
         A failed delete is non-fatal: the point lingers and reads ignore it
         because the PostgreSQL lookup misses. It is not silent, though — the
         ids are recorded as pending deletes with a ``DELETE_FAILED`` failure so
-        :meth:`retry_failed` finishes the mirror later.
+        :meth:`retry_failed` finishes the mirror later. The failed delete
+        supersedes an older pending failed upsert for the same id, so retrying
+        can never recreate a point whose row is gone; a later explicit upsert of
+        a newly authoritative record supersedes the pending delete instead.
         """
         if not ids:
             return DeleteSummary(deleted=0, failed=0)
@@ -254,15 +257,18 @@ class QdrantSyncService:
     ) -> tuple[SyncFailure, ...]:
         """Record ids whose mirrored delete failed, keeping one entry per id.
 
-        A repeated failure overwrites the earlier failure for the same id so the
-        diagnostics describe the latest attempt, and the id stays pending so a
-        later retry finishes the mirror.
+        The delete supersedes any older pending failed upsert for the same id:
+        the stale record is dropped, so :meth:`retry_failed` cannot recreate a
+        point whose PostgreSQL row is already gone. A repeated failure overwrites
+        the earlier failure for the same id so the diagnostics describe the latest
+        attempt, and the id stays pending so a later retry finishes the mirror.
         """
         pending = self._pending_deletes.setdefault(collection, [])
         seen = set(pending)
         for record_id in ids:
             if record_id not in seen:
                 pending.append(record_id)
+            self._failed_records.pop((collection, record_id), None)
         failures = tuple(
             SyncFailure(collection, record_id, DELETE_FAILED, type(exc).__name__)
             for record_id in ids

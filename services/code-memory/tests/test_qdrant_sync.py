@@ -399,6 +399,111 @@ async def test_successful_upsert_clears_a_pending_delete() -> None:
     assert len(second.failures) == 1
 
 
+async def test_delete_supersedes_a_stale_failed_upsert() -> None:
+    """A failed delete must drop the stale upsert so retry cannot revive it."""
+    client = _mock_client()
+    client.upsert.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    upsert_failure = await service.sync_records("code_chunks", [record])
+
+    assert upsert_failure.failed == 1
+    assert upsert_failure.failures[0].stage == UPSERT_FAILED
+    assert client.upsert.await_count == 1
+    assert provider.embed_calls == [[record.text]]
+
+    client.delete.side_effect = RuntimeError("still down")
+    delete_failure = await service.delete_records("code_chunks", [record.id])
+
+    assert delete_failure.failed == 1
+    assert [failure.stage for failure in service.failures] == [DELETE_FAILED]
+
+    client.upsert.side_effect = None
+    client.delete.side_effect = None
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert retry.failed == 0
+    assert service.failures == ()
+    assert client.upsert.await_count == 1
+    assert provider.embed_calls == [[record.text]]
+    client.delete.assert_awaited_with(
+        collection_name="code_chunks", points_selector=qm.PointIdsList(points=[str(record.id)])
+    )
+
+
+async def test_superseded_upsert_stays_stale_while_the_delete_keeps_failing() -> None:
+    client = _mock_client()
+    client.upsert.side_effect = RuntimeError("qdrant down")
+    client.delete.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    await service.sync_records("code_chunks", [record])
+    await service.delete_records("code_chunks", [record.id])
+
+    client.delete.side_effect = None
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert retry.failed == 0
+    assert client.upsert.await_count == 1
+
+    client.delete.side_effect = RuntimeError("down again")
+    repeated = await service.delete_records("code_chunks", [record.id])
+
+    assert repeated.failed == 1
+    assert len(service.failures) == 1
+    assert service.failures[0].stage == DELETE_FAILED
+    assert service.failures[0].record_id == record.id
+
+
+async def test_later_upsert_supersedes_a_pending_delete() -> None:
+    client = _mock_client()
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    record = _record()
+
+    client.delete.side_effect = RuntimeError("qdrant down")
+    await service.delete_records("code_chunks", [record.id])
+
+    client.delete.side_effect = None
+    superseding = await service.sync_records("code_chunks", [record])
+
+    assert superseding.synced == 1
+    assert service.failures == ()
+
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry == SyncSummary(synced=0, skipped=0, failed=0)
+    assert client.delete.await_count == 1
+
+
+async def test_pending_delete_in_another_collection_is_unaffected() -> None:
+    client = _mock_client()
+    client.delete.side_effect = RuntimeError("qdrant down")
+    provider = FakeEmbeddingProvider()
+    service = QdrantSyncService(client, provider)
+    first, second = _record(), _record()
+
+    await service.delete_records("code_chunks", [first.id])
+    await service.delete_records("agent_memories", [second.id])
+
+    client.delete.side_effect = None
+    retry = await service.retry_failed("code_chunks")
+
+    assert retry.synced == 1
+    assert retry.failed == 0
+    assert [failure.record_id for failure in service.failures] == [second.id]
+    assert service.failures[0].collection == "agent_memories"
+    assert service.failures[0].stage == DELETE_FAILED
+    assert client.delete.await_count == 3
+    assert client.delete.await_args.kwargs["collection_name"] == "code_chunks"
+
+
 # ---------------------------------------------------------------------------
 # Reconciliation skeleton
 # ---------------------------------------------------------------------------
