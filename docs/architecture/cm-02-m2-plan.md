@@ -1,6 +1,6 @@
 # CM-02-M2 Proposed Implementation Breakdown
 
-Implements the CM-02-M1 design. **Steps 1–7 implemented; Step 8 not started.**
+Implements the CM-02-M1 design. **Steps 1–8 implemented.**
 Ordered so each step is independently reviewable and testable.
 
 ## Step 1 — Alembic scaffolding (implemented)
@@ -184,7 +184,7 @@ Three review findings on Step 7 were addressed; nothing outside the reviewed are
    and on update against the resulting row, so no source can end up in a contradictory
    state. `content_hash` remains immutable.
 
-## Step 8 — Schema compatibility gate + docs
+## Step 8 — Schema compatibility gate + docs (implemented)
 
 The service must never execute database-dependent MCP operations against an
 incompatible or unmigrated schema, and must never apply migrations itself (ADR-006).
@@ -217,6 +217,39 @@ incompatible or unmigrated schema, and must never apply migrations itself (ADR-0
   as incompatible.
 - Update `docs/architecture/` status lines from "Design only" to implemented once
   merged; record any deviations from this plan as new ADRs or open-question updates.
+
+### Implemented behaviour and deviations
+
+Implemented in `services/code-memory/src/code_memory/database/schema.py`, wired into
+`Application.startup()`, `HealthChecker.readiness()`, and `Application.stack_info()`.
+
+- `EXPECTED_SCHEMA_REVISION = "0001_baseline"` is a code constant; no environment
+  variable may override it. The gate reads `public.alembic_version` via
+  `to_regclass` plus a single-row SELECT, inside a 10-second bound, once at startup
+  after dependency verification, and caches the result on the `Application` instance.
+  Nothing migrates, creates tables, or repairs schema.
+- Reported reasons are `compatible`, `missing_table` (no `alembic_version` table),
+  `missing_revision` (table present but empty), `mismatch` (present but not expected,
+  carrying expected and actual revisions), and `check_error` (unreadable or timed out).
+  The last two exceed the three outcomes listed in the plan; `check_error` is required
+  so an unreachable or locked revision table degrades readiness instead of surfacing a
+  raw driver error, and reports only the exception type name, never its message.
+- **Deviation (deliberate): the guard also fails closed when never evaluated.**
+  `SchemaGate.require_compatible()` rejects unless the startup check proved
+  compatibility, so a database-dependent operation runs only against a verified
+  schema. A never-evaluated gate reports `not_evaluated` rather than silently passing.
+- **Deviation (scope): no MCP tool handlers are wired to the guard yet.** The current
+  surface is `stack_info` and `embedding_diagnostic`, neither of which reads the
+  relational schema, so no artificial handler was added. The reusable guard is
+  implemented, cached, and covered by tests; future database-dependent handlers must
+  call `Application.require_schema()` before any SQL.
+- `/health/live` stays healthy in every schema state, including `check_error`.
+  `/health/ready` degrades on any incompatible or unverified state, and
+  `embedding_diagnostic` is unaffected by schema state. `stack_info` exposes the cached
+  diagnostic without credentials, database URLs, or raw exception messages.
+- `SchemaGate.reset()` clears the cached result; `Application.shutdown()` calls it, so
+  the next startup re-evaluates. The service never crashes or restart-loops on schema
+  state.
 
 ## Verification gates (every step)
 

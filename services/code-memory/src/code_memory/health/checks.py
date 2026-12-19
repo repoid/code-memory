@@ -2,6 +2,8 @@ import re
 import time
 from typing import Any, Protocol
 
+from code_memory.database.schema import SchemaGate
+
 _CREDENTIAL_IN_URL = re.compile(r"://[^/@\s]*:[^/@\s]*@")
 
 
@@ -22,6 +24,7 @@ class HealthChecker:
         redis: Checkable | None = None,
         qdrant: Checkable | None = None,
         embeddings: Checkable | None = None,
+        schema: SchemaGate | None = None,
     ) -> None:
         self._dependencies: dict[str, Checkable] = {}
         for name, client in (
@@ -32,8 +35,10 @@ class HealthChecker:
         ):
             if client is not None:
                 self._dependencies[name] = client
+        self._schema = schema
 
     def liveness(self) -> dict[str, Any]:
+        """Process liveness; independent of dependency and schema state."""
         return {"status": "ok", "service": "code-memory"}
 
     async def readiness(self) -> dict[str, Any]:
@@ -56,8 +61,19 @@ class HealthChecker:
                 healthy = False
             dependencies[name] = entry
 
-        return {
+        report: dict[str, Any] = {
             "status": "ok" if healthy else "degraded",
             "dependencies": dependencies,
-            "duration_ms": round((time.monotonic() - started) * 1000, 2),
         }
+
+        # Schema compatibility is cached at startup; this only reports it.
+        schema = self._schema
+        if schema is not None and schema.evaluated:
+            diagnostic = schema.diagnostic
+            if diagnostic is not None:
+                report["schema"] = diagnostic.as_dict()
+                if not diagnostic.compatible:
+                    report["status"] = "degraded"
+
+        report["duration_ms"] = round((time.monotonic() - started) * 1000, 2)
+        return report

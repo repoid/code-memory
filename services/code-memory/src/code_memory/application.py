@@ -4,7 +4,11 @@ import time
 from typing import Any
 
 from code_memory.config import Settings
-from code_memory.database import PostgresDatabase, QdrantDatabase, RedisDatabase
+from code_memory.database import PostgresDatabase, QdrantDatabase, RedisDatabase, SchemaGate
+from code_memory.database.schema import (
+    SCHEMA_CHECK_TIMEOUT_SECONDS,
+    STATUS_NOT_EVALUATED,
+)
 from code_memory.embeddings import UnslothEmbeddingProvider
 from code_memory.health import HealthChecker
 from code_memory.sync import ensure_collections
@@ -28,6 +32,7 @@ class Application:
         self.redis: RedisDatabase | None = None
         self.qdrant: QdrantDatabase | None = None
         self.embeddings: UnslothEmbeddingProvider | None = None
+        self.schema = SchemaGate()
         self._started = False
 
     @property
@@ -60,10 +65,39 @@ class Application:
             await self._shutdown_quietly()
             raise
 
+        await self._check_schema()
         await self._bootstrap_collections()
 
         self._started = True
         logger.info("Application started; all dependencies verified")
+
+    async def _check_schema(self) -> None:
+        """Verify the pinned schema revision against the database (ADR-006).
+
+        Never fatal: a connectivity failure already failed startup above, and an
+        incompatible schema must not crash or restart-loop the service. The result
+        is cached and re-evaluated only on startup; nothing here migrates or repairs
+        schema.
+        """
+        postgres = self.postgres
+        engine = getattr(postgres, "engine", None)
+        if engine is None:
+            logger.warning("PostgreSQL engine unavailable; schema compatibility not evaluated")
+            return
+        try:
+            diagnostic = await self.schema.evaluate(engine, timeout=SCHEMA_CHECK_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - evaluate() already reports; this is a backstop
+            logger.warning(
+                "Schema compatibility check failed (%s); database-dependent operations gated",
+                type(exc).__name__,
+            )
+            self.schema.reset()
+            return
+        logger.info("Schema compatibility: %s", diagnostic.describe())
+
+    def require_schema(self) -> None:
+        """Fail closed for database-dependent operations before any SQL executes."""
+        self.schema.require_compatible()
 
     async def _bootstrap_collections(self) -> None:
         """Create configured Qdrant collections if missing (OQ-8 default).
@@ -164,6 +198,7 @@ class Application:
 
     async def shutdown(self) -> None:
         self._started = False
+        self.schema.reset()
         for client in (self.embeddings, self.qdrant, self.redis, self.postgres):
             if client is not None:
                 try:
@@ -180,10 +215,18 @@ class Application:
             redis=self.redis,
             qdrant=self.qdrant,
             embeddings=self.embeddings,
+            schema=self.schema,
         )
 
     def stack_info(self) -> dict[str, Any]:
         settings = self.settings
+        schema = self.schema
+        diagnostic = schema.diagnostic
+        schema_info: dict[str, Any] = {"expected_revision": schema.expected_revision}
+        if diagnostic is not None:
+            schema_info.update(diagnostic.as_dict())
+        else:
+            schema_info["status"] = STATUS_NOT_EVALUATED
         return {
             "service": "Code Memory",
             "environment": settings.app_env,
@@ -194,4 +237,5 @@ class Application:
                 "memory": settings.qdrant_memory_collection,
                 "docs": settings.qdrant_docs_collection,
             },
+            "schema": schema_info,
         }
