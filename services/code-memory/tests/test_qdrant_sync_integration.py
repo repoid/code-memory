@@ -4,6 +4,7 @@ Skipped when Qdrant is unreachable. Collections are UUID-suffixed and torn down
 so repeated runs stay idempotent.
 """
 
+import hashlib
 import os
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -12,8 +13,17 @@ import pytest
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http.models import Distance, PointStruct, VectorParams
+from sqlalchemy.ext.asyncio import AsyncEngine
 
+from code_memory.documentation import (
+    ChunkInput,
+    DocumentationChunkService,
+    DocumentationSourceService,
+    SourceInput,
+)
 from code_memory.embeddings import EmbeddingError, EmbeddingProvider, EmbeddingResult
+from code_memory.memory import AgentMemoryService, MemoryInput
+from code_memory.registry import ProjectRegistryService, RepositoryRegistryService
 from code_memory.sync.reconcile import QdrantReconciler
 from code_memory.sync.writepath import QdrantSyncService, VectorRecord
 
@@ -244,5 +254,105 @@ async def test_retry_failed_resyncs_against_live_qdrant(
         assert retry.synced == 1
         assert service.failures == ()
         assert await _point_hashes(qdrant_client, name) == {str(record.id): "a" * 64}
+    finally:
+        await _delete_if_present(qdrant_client, name)
+
+
+async def test_memory_point_matches_its_postgresql_row_against_live_qdrant(
+    qdrant_client: AsyncQdrantClient, db_engine: AsyncEngine
+) -> None:
+    name = _collection_name("memory")
+    projects = ProjectRegistryService(db_engine)
+    repositories = RepositoryRegistryService(db_engine)
+    project = await projects.create_project(slug="memory-live", display_name="Memory Live")
+    repository = await repositories.register_repository(
+        project.id, "https://github.com/repoid/memory-live.git", name="memory-live"
+    )
+    sync = QdrantSyncService(qdrant_client, FakeEmbeddingProvider())
+    memories = AgentMemoryService(db_engine, sync=sync, collection=name)
+    try:
+        await _create_collection(qdrant_client, name)
+
+        memory = await memories.create_memory(
+            MemoryInput(
+                scope="repository",
+                memory_type="decision",
+                title="Live memory",
+                content="Agent memories mirror into Qdrant with matching UUIDs.",
+                project_id=project.id,
+                repository_id=repository.id,
+            )
+        )
+
+        points, _offset = await qdrant_client.scroll(
+            collection_name=name, limit=10, with_payload=True
+        )
+        assert [str(point.id) for point in points] == [str(memory.id)]
+        payload = points[0].payload or {}
+        assert payload["id"] == str(memory.id)
+        assert payload["scope"] == "repository"
+        assert payload["project_id"] == str(project.id)
+        assert payload["repository_id"] == str(repository.id)
+        assert payload["content_hash"] == hashlib.sha256(memory.content.encode("utf-8")).hexdigest()
+
+        await memories.delete_memory(memory.id)
+        remaining, _offset = await qdrant_client.scroll(collection_name=name, limit=10)
+        assert remaining == []
+    finally:
+        await _delete_if_present(qdrant_client, name)
+
+
+async def test_documentation_chunk_points_match_their_postgresql_rows_against_live_qdrant(
+    qdrant_client: AsyncQdrantClient, db_engine: AsyncEngine
+) -> None:
+    name = _collection_name("docchunks")
+    projects = ProjectRegistryService(db_engine)
+    repositories = RepositoryRegistryService(db_engine)
+    project = await projects.create_project(slug="docs-live", display_name="Docs Live")
+    repository = await repositories.register_repository(
+        project.id, "https://github.com/repoid/docs-live.git", name="docs-live"
+    )
+    sync = QdrantSyncService(qdrant_client, FakeEmbeddingProvider())
+    sources = DocumentationSourceService(db_engine, sync=sync, collection=name)
+    chunks = DocumentationChunkService(db_engine, sync=sync, collection=name)
+    try:
+        await _create_collection(qdrant_client, name)
+
+        source = await sources.create_source(
+            SourceInput(
+                scope="repository",
+                source_type="text",
+                title="Live docs",
+                content="Documentation chunks carry their source scope.",
+                project_id=project.id,
+                repository_id=repository.id,
+            )
+        )
+        created = await chunks.insert_chunks(
+            source.id,
+            [
+                ChunkInput(ordinal=0, content="First chunk."),
+                ChunkInput(ordinal=1, content="Second."),
+            ],
+        )
+
+        points, _offset = await qdrant_client.scroll(
+            collection_name=name, limit=10, with_payload=True
+        )
+        assert sorted(str(point.id) for point in points) == sorted(
+            str(chunk.id) for chunk in created
+        )
+        payload = (
+            next(point.payload for point in points if str(point.id) == str(created[0].id)) or {}
+        )
+        assert payload["scope"] == "repository"
+        assert payload["source_id"] == str(source.id)
+        assert payload["project_id"] == str(project.id)
+        assert payload["repository_id"] == str(repository.id)
+        assert payload["content_hash"] == created[0].content_hash
+
+        await sources.delete_source(source.id)
+        remaining, _offset = await qdrant_client.scroll(collection_name=name, limit=10)
+        assert remaining == []
     finally:
         await _delete_if_present(qdrant_client, name)

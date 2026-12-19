@@ -1,6 +1,6 @@
 # CM-02-M2 Proposed Implementation Breakdown
 
-Implements the CM-02-M1 design. **Steps 1–6 implemented; Steps 7–8 not started.**
+Implements the CM-02-M1 design. **Steps 1–7 implemented; Step 8 not started.**
 Ordered so each step is independently reviewable and testable.
 
 ## Step 1 — Alembic scaffolding (implemented)
@@ -124,12 +124,40 @@ Ordered so each step is independently reviewable and testable.
 - Reconciliation job skeleton (orphan cleanup + backfill) per OQ-6 default; interval
   configurable, off in development.
 
-## Step 7 — Memories and documentation persistence
+## Step 7 — Memories and documentation persistence (implemented)
 
 - `agent_memories` CRUD with scope CHECK enforcement exercised in tests; TTL sweep job
   for `expires_at` (OQ-10 default).
 - `documentation_sources` / `documentation_chunks` ingestion with `content_hash`
   idempotence (OQ-5 default: unique-index rejection).
+
+Implemented as `AgentMemoryService` (`src/code_memory/memory/service.py`) and
+`DocumentationSourceService` / `DocumentationChunkService`
+(`src/code_memory/documentation/{sources,chunks}.py`), each taking an `AsyncEngine` plus
+an optional `sync`/`collection` pair that reuses the existing `QdrantSyncService` rather
+than introducing a second embedding/sync abstraction. PostgreSQL row is committed first,
+then embedded and upserted; embedding or Qdrant failures leave the row intact and are
+surfaced through `QdrantSyncService` failure tracking, retried by `retry_failed`.
+
+Deviations recorded during implementation (all intentional, all tested):
+
+- **Archive is `expires_at`, not a flag.** `agent_memories` has no `archived` column;
+  `archive_memory` sets `expires_at = now()` and deletes the Qdrant point, keeping the row
+  for the TTL sweep and audit history. Consequence: an archived memory is excluded from
+  retrieval, so `get_memory` raises `MemoryNotFoundError` for it — "the row survives
+  archive" is only observable with a direct SQL query, which the test suite does.
+- **Ownership payload omits `session_id`.** `uuid-qdrant-contract.md` §2 and
+  `PAYLOAD_INDEX_FIELDS` do not index it, so memory payloads carry `scope`,
+  `content_hash`, and `project_id`/`repository_id` only when non-None.
+- **Memory payloads carry a computed `content_hash`.** `agent_memories` has no
+  `content_hash` column; the payload hash is SHA-256 of `content`, which is stable across
+  calls and therefore safe for `QdrantReconciler` staleness detection.
+- **`documentation_sources.content_hash` is immutable.** The table has no `content`
+  column, so updating a source mutates only `title`/`uri`/`source_type`.
+- **`QdrantSyncService.delete_records` added.** Collection-scoped point deletion by UUID
+  is not fatal: failures are logged and reported, and the point is left for reconciliation.
+- **Timestamps are written app-side** with `datetime.now(UTC)` instead of `func.now()` to
+  keep ORM instances usable after commit.
 
 ## Step 8 — Schema compatibility gate + docs
 

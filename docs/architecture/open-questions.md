@@ -17,6 +17,18 @@ defaults are **proposals, not approvals**.
 | OQ-9 | **Local-only repository identity.** A path-derived key was rejected (relocation would change identity). Proposed replacement (data-model.md §2): `local:<random-uuid7-token>` generated once at registration, stored in `canonical_key`, path-independent; optional `.code-memory` marker file in the checkout for duplicate-registration prevention, with fail-closed behavior when the marker is missing/stale. Approve the scheme and the marker-file mechanism? | Yes, as specified in data-model.md §2 (prefix reserved against collisions; marker never committed; lost marker requires explicit operator key or explicit new-registration confirmation). | M2 registry API (Step 4) | A different scheme changes key format and duplicate-detection mechanics only; no schema impact before first data. Without any duplicate-prevention mechanism, two registrations of one local checkout create two repositories. |
 | OQ-10 | **Memory TTL vs. importance.** Is `expires_at` (proposed nullable TTL) the right lifecycle control for memories, or should eviction be importance-based with no explicit TTL? | Keep nullable `expires_at` (explicit, simple); importance-based eviction deferred. | M2 sweep job | Importance-based eviction changes the sweep job design, not the schema. |
 
+Defaults exercised by CM-02-M2 Step 7 (still proposals, not approvals):
+
+- **OQ-5** — duplicate documentation content is rejected within a scope by the three
+  partial unique indexes; `DocumentationSourceService` maps the database `IntegrityError`
+  to a structured `SourceConflictError`, never a raw DB exception.
+- **OQ-10** — `AgentMemoryService.sweep_expired` deletes expired `agent_memories` rows and
+  their Qdrant points; archiving reuses the same column (`expires_at`) instead of adding a
+  flag. Importance-based eviction remains deferred.
+- **OQ-1** — session-scoped memories still treat `session_id` as an opaque, unauthenticated
+  string; caller-supplied project identity is validated against the ownership lattice but is
+  not authentication.
+
 ## Resolved
 
 | ID | Decision | Decided | Outcome |

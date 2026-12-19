@@ -135,6 +135,29 @@ class QdrantSyncService:
         self._clear(collection, [record.id for record in targets])
         return SyncSummary(synced=len(targets), skipped=skipped, failed=0)
 
+    async def delete_records(self, collection: str, ids: Sequence[uuid.UUID]) -> int:
+        """Delete points by id, mirroring a PostgreSQL delete (contract §3, §7).
+
+        Returns the number of ids removed. A failed delete is non-fatal: the
+        point lingers and reconciliation removes it, and reads ignore it
+        because the PostgreSQL lookup misses.
+        """
+        if not ids:
+            return 0
+        points = qm.PointIdsList(points=[str(record_id) for record_id in ids])
+        try:
+            await self._client.delete(collection_name=collection, points_selector=points)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Qdrant delete failed for %d point(s) in %s: %s",
+                len(ids),
+                collection,
+                type(exc).__name__,
+            )
+            return 0
+        self._clear(collection, list(ids))
+        return len(ids)
+
     async def retry_failed(self, collection: str) -> SyncSummary:
         """Re-sync the records whose failures belong to the given collection.
 

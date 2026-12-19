@@ -1,10 +1,11 @@
 # Code Memory — CM-02-M1 Persistence Architecture
 
-Status: **Partially implemented.** CM-02-M2 Steps 1–6 are implemented (Alembic
+Status: **Partially implemented.** CM-02-M2 Steps 1–7 are implemented (Alembic
 scaffolding, baseline migration `0001_baseline`, typed SQLAlchemy 2.x models, the
-project/repository/branch registry services, indexing-run and chunk persistence, and the
-Qdrant collection bootstrap with sync/reconciliation primitives). Steps 7–8 are not
-started. This package remains the reviewable specification for the remaining steps.
+project/repository/branch registry services, indexing-run and chunk persistence, the
+Qdrant collection bootstrap with sync/reconciliation primitives, and agent-memory plus
+documentation source/chunk persistence). Step 8 is not started. This package remains the
+reviewable specification for the remaining steps.
 
 This package defines the PostgreSQL persistence layer for Code Memory: a single shared
 instance that serves multiple projects, with a data-driven project/repository registry,
