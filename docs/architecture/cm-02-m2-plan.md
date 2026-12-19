@@ -225,26 +225,31 @@ Implemented in `services/code-memory/src/code_memory/database/schema.py`, wired 
 
 - `EXPECTED_SCHEMA_REVISION = "0001_baseline"` is a code constant; no environment
   variable may override it. The gate reads `public.alembic_version` via
-  `to_regclass` plus a single-row SELECT, inside a 10-second bound, once at startup
-  after dependency verification, and caches the result on the `Application` instance.
-  Nothing migrates, creates tables, or repairs schema.
-- Reported reasons are `compatible`, `missing_table` (no `alembic_version` table),
-  `missing_revision` (table present but empty), `mismatch` (present but not expected,
-  carrying expected and actual revisions), and `check_error` (unreadable or timed out).
-  The last two exceed the three outcomes listed in the plan; `check_error` is required
-  so an unreachable or locked revision table degrades readiness instead of surfacing a
-  raw driver error, and reports only the exception type name, never its message.
-- **Deviation (deliberate): the guard also fails closed when never evaluated.**
+  `to_regclass` plus one SELECT of **every** current revision row, inside a 10-second
+  bound, once at startup after dependency verification, and caches the result on the
+  `Application` instance. Nothing migrates, creates tables, or repairs schema.
+- Reported reasons are `compatible` (exactly one row equal to the pin), `missing_table`
+  (no `alembic_version` table), `missing_revision` (table present but no rows),
+  `mismatch` (one row, not the expected revision), `multiple_revisions` (two or more
+  current heads — incompatible even when one row equals the pin, reported through
+  `actual_revisions`), and `check_error` (unreadable or timed out). The last two exceed
+  the outcomes listed in the plan; `check_error` is required so an unreachable or locked
+  revision table degrades readiness instead of surfacing a raw driver error, and reports
+  only the exception type name, never its message.
+- **Deviation (deliberate): the guard and readiness fail closed when never evaluated.**
   `SchemaGate.require_compatible()` rejects unless the startup check proved
-  compatibility, so a database-dependent operation runs only against a verified
-  schema. A never-evaluated gate reports `not_evaluated` rather than silently passing.
+  compatibility, and `/health/ready` reports `degraded` with a `not_evaluated`
+  diagnostic (plus the expected revision) whenever a gate was supplied but never
+  evaluated. A database-dependent operation therefore runs only against a verified
+  schema, and an unverified readiness cannot masquerade as ready. A `HealthChecker`
+  built without any gate keeps its previous contract and reports no `schema` key.
 - **Deviation (scope): no MCP tool handlers are wired to the guard yet.** The current
   surface is `stack_info` and `embedding_diagnostic`, neither of which reads the
   relational schema, so no artificial handler was added. The reusable guard is
   implemented, cached, and covered by tests; future database-dependent handlers must
   call `Application.require_schema()` before any SQL.
-- `/health/live` stays healthy in every schema state, including `check_error`.
-  `/health/ready` degrades on any incompatible or unverified state, and
+- `/health/live` stays healthy in every schema state, including `check_error` and
+  `not_evaluated`. `/health/ready` degrades on any incompatible or unverified state, and
   `embedding_diagnostic` is unaffected by schema state. `stack_info` exposes the cached
   diagnostic without credentials, database URLs, or raw exception messages.
 - `SchemaGate.reset()` clears the cached result; `Application.shutdown()` calls it, so

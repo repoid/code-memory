@@ -28,10 +28,15 @@ REASON_COMPATIBLE = "compatible"
 REASON_MISSING_TABLE = "missing_table"
 REASON_MISSING_REVISION = "missing_revision"
 REASON_MISMATCH = "mismatch"
+REASON_MULTIPLE_REVISIONS = "multiple_revisions"
 REASON_CHECK_ERROR = "check_error"
 
 TABLE_EXISTS_SQL = text(f"SELECT to_regclass('public.{ALEMBIC_VERSION_TABLE}')")
-CURRENT_REVISION_SQL = text(f"SELECT version_num FROM {ALEMBIC_VERSION_TABLE} LIMIT 1")
+# Every current head, not just one: Alembic may record several rows, and ordering
+# is irrelevant to the decision (only a single row can be compatible).
+CURRENT_REVISIONS_SQL = text(
+    f"SELECT version_num FROM {ALEMBIC_VERSION_TABLE} ORDER BY version_num"
+)
 
 # Bounded so an unresponsive database cannot stall startup beyond the check budget.
 SCHEMA_CHECK_TIMEOUT_SECONDS = 10.0
@@ -51,6 +56,7 @@ class SchemaDiagnostic:
     reason: str
     expected_revision: str
     actual_revision: str | None = None
+    actual_revisions: tuple[str, ...] | None = None
     error_type: str | None = None
 
     @property
@@ -69,11 +75,16 @@ class SchemaDiagnostic:
         }
         if self.actual_revision is not None:
             payload["actual_revision"] = self.actual_revision
+        if self.actual_revisions is not None:
+            payload["actual_revisions"] = list(self.actual_revisions)
         if self.error_type is not None:
             payload["error_type"] = self.error_type
         return payload
 
     def describe(self) -> str:
+        if self.actual_revisions is not None:
+            heads = ", ".join(self.actual_revisions)
+            return f"expected {self.expected_revision}, current heads {heads} ({self.reason})"
         if self.actual_revision is None:
             return f"expected {self.expected_revision}, actual revision unavailable ({self.reason})"
         return f"expected {self.expected_revision}, actual {self.actual_revision} ({self.reason})"
@@ -106,6 +117,15 @@ class SchemaGate:
     def compatible(self) -> bool:
         return self._diagnostic is not None and self._diagnostic.compatible
 
+    def cached(self) -> SchemaDiagnostic:
+        """Cached diagnostic, or an explicit not-evaluated one when never checked."""
+        diagnostic = self._diagnostic
+        return (
+            diagnostic
+            if diagnostic is not None
+            else not_evaluated_diagnostic(self.expected_revision)
+        )
+
     async def evaluate(
         self, engine: EngineConnector, timeout: float | None = None
     ) -> SchemaDiagnostic:
@@ -122,12 +142,7 @@ class SchemaGate:
                     self.expected_revision, REASON_CHECK_ERROR, error_type="TimeoutError"
                 )
         self._diagnostic = diagnostic
-        logger.info(
-            "Schema compatibility check: %s (expected %s, actual %s)",
-            diagnostic.reason,
-            diagnostic.expected_revision,
-            diagnostic.actual_revision or "unavailable",
-        )
+        logger.info("Schema compatibility check: %s", diagnostic.describe())
         return diagnostic
 
     def require_compatible(self) -> SchemaDiagnostic:
@@ -138,7 +153,7 @@ class SchemaGate:
         """
         diagnostic = self._diagnostic
         if diagnostic is None:
-            raise SchemaIncompatibleError(_not_evaluated(self.expected_revision))
+            raise SchemaIncompatibleError(not_evaluated_diagnostic(self.expected_revision))
         if not diagnostic.compatible:
             raise SchemaIncompatibleError(diagnostic)
         return diagnostic
@@ -148,7 +163,8 @@ class SchemaGate:
         self._diagnostic = None
 
 
-def _not_evaluated(expected_revision: str) -> SchemaDiagnostic:
+def not_evaluated_diagnostic(expected_revision: str) -> SchemaDiagnostic:
+    """Explicit "no check has run yet" diagnostic; never treated as compatible."""
     return SchemaDiagnostic(
         status=STATUS_NOT_EVALUATED,
         reason=STATUS_NOT_EVALUATED,
@@ -160,6 +176,7 @@ def _incompatible(
     expected_revision: str,
     reason: str,
     actual_revision: str | None = None,
+    actual_revisions: tuple[str, ...] | None = None,
     error_type: str | None = None,
 ) -> SchemaDiagnostic:
     return SchemaDiagnostic(
@@ -167,6 +184,7 @@ def _incompatible(
         reason=reason,
         expected_revision=expected_revision,
         actual_revision=actual_revision,
+        actual_revisions=actual_revisions,
         error_type=error_type,
     )
 
@@ -178,10 +196,16 @@ async def _read_diagnostic(engine: EngineConnector, expected_revision: str) -> S
             table_exists = bool(table_result.scalar_one())
             if not table_exists:
                 return _incompatible(expected_revision, REASON_MISSING_TABLE)
-            rows = (await connection.execute(CURRENT_REVISION_SQL)).all()
-            if not rows or rows[0][0] is None:
+            rows = (await connection.execute(CURRENT_REVISIONS_SQL)).all()
+            revisions = tuple(str(row[0]) for row in rows if row[0] is not None)
+            if not revisions:
                 return _incompatible(expected_revision, REASON_MISSING_REVISION)
-            actual = str(rows[0][0])
+            if len(revisions) > 1:
+                # Several current heads: no single row may stand in for the schema.
+                return _incompatible(
+                    expected_revision, REASON_MULTIPLE_REVISIONS, actual_revisions=revisions
+                )
+            actual = revisions[0]
             if actual == expected_revision:
                 return SchemaDiagnostic(
                     status=STATUS_COMPATIBLE,

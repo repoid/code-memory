@@ -66,14 +66,14 @@ class HealthChecker:
             "dependencies": dependencies,
         }
 
-        # Schema compatibility is cached at startup; this only reports it.
+        # Schema compatibility is cached at startup; this only reports it. A supplied
+        # gate that was never evaluated fails closed like every other gate failure.
         schema = self._schema
-        if schema is not None and schema.evaluated:
-            diagnostic = schema.diagnostic
-            if diagnostic is not None:
-                report["schema"] = diagnostic.as_dict()
-                if not diagnostic.compatible:
-                    report["status"] = "degraded"
+        if schema is not None:
+            diagnostic = schema.cached()
+            report["schema"] = diagnostic.as_dict()
+            if not diagnostic.compatible:
+                report["status"] = "degraded"
 
         report["duration_ms"] = round((time.monotonic() - started) * 1000, 2)
         return report

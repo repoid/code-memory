@@ -37,13 +37,20 @@ out-of-date schema. M2 therefore implements an explicit compatibility gate
 `services/code-memory/src/code_memory/database/schema.py`:
 
 - The image pins its expected Alembic revision in code (`EXPECTED_SCHEMA_REVISION`,
-  currently `0001_baseline`); at startup the service reads `alembic_version` once,
-  caches the comparison result on the application instance, and never re-reads it
-  afterwards. Nothing migrates, creates tables, or repairs schema.
+  currently `0001_baseline`); at startup the service reads **every** current
+  `alembic_version` row once, caches the comparison result on the application
+  instance, and never re-reads it afterwards. Nothing migrates, creates tables, or
+  repairs schema.
+- Compatibility requires exactly one current revision equal to the pin. Zero rows
+  report `missing_revision`; two or more heads report `multiple_revisions` and are
+  incompatible even when one row equals the pin, so no row is silently selected and no
+  result depends on row ordering. A single non-matching row reports `mismatch`.
 - `/health/ready` reports degraded with a structured reason on `missing_table`,
-  `missing_revision`, `mismatch`, or `check_error`; `/health/live` never depends on
-  migration state and stays healthy in every case. The cached diagnostic is also
-  exposed through the `stack_info` MCP tool without credentials or raw driver messages.
+  `missing_revision`, `mismatch`, `multiple_revisions`, or `check_error`; it also
+  degrades while a supplied gate has never been evaluated (`not_evaluated`).
+  `/health/live` never depends on migration state and stays healthy in every case. The
+  cached diagnostic is also exposed through the `stack_info` MCP tool without
+  credentials or raw driver messages.
 - While the gate is failed, database-dependent operations must call
   `SchemaGate.require_compatible()` before executing any SQL and are rejected with a
   structured `schema_incompatible` error carrying expected and actual revisions — no

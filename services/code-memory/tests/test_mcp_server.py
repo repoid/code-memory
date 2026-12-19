@@ -124,9 +124,12 @@ async def test_health_routes() -> None:
         assert live.json()["status"] == "ok"
 
         ready = http.get("/health/ready")
-        assert ready.status_code == 200
+        # The patched Postgres double exposes no engine, so the startup schema gate
+        # is never evaluated; readiness fails closed rather than reporting ok.
+        assert ready.status_code == 503
         body = ready.json()
-        assert body["status"] == "ok"
+        assert body["status"] == "degraded"
+        assert body["schema"]["status"] == "not_evaluated"
         assert set(body["dependencies"]) == {
             "postgres",
             "redis",

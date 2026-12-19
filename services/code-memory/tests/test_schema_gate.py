@@ -27,8 +27,10 @@ from code_memory.database.schema import (
     REASON_MISMATCH,
     REASON_MISSING_REVISION,
     REASON_MISSING_TABLE,
+    REASON_MULTIPLE_REVISIONS,
     STATUS_COMPATIBLE,
     STATUS_INCOMPATIBLE,
+    STATUS_NOT_EVALUATED,
     SchemaGate,
     SchemaIncompatibleError,
 )
@@ -198,6 +200,37 @@ async def test_mismatched_revision_reports_expected_and_actual() -> None:
     assert diagnostic.expected_revision == EXPECTED_SCHEMA_REVISION
 
 
+async def test_multiple_revisions_including_the_expected_one_are_incompatible() -> None:
+    # Deliberately unordered: no row may stand in for the schema state.
+    engine = _FakeEngine([_Scalar(1), _Rows([(WRONG_REVISION,), (EXPECTED_SCHEMA_REVISION,)])])
+    diagnostic = await SchemaGate().evaluate(engine)
+
+    assert diagnostic.status == STATUS_INCOMPATIBLE
+    assert diagnostic.reason == REASON_MULTIPLE_REVISIONS
+    assert not diagnostic.compatible
+    assert diagnostic.actual_revision is None
+    assert diagnostic.actual_revisions == (WRONG_REVISION, EXPECTED_SCHEMA_REVISION)
+
+
+async def test_multiple_revisions_without_the_expected_one_are_incompatible() -> None:
+    engine = _FakeEngine([_Scalar(1), _Rows([(WRONG_REVISION,), (f"0002_{WRONG_REVISION}",)])])
+    diagnostic = await SchemaGate().evaluate(engine)
+
+    assert diagnostic.status == STATUS_INCOMPATIBLE
+    assert diagnostic.reason == REASON_MULTIPLE_REVISIONS
+    assert not diagnostic.compatible
+    assert EXPECTED_SCHEMA_REVISION not in (diagnostic.actual_revisions or ())
+
+
+async def test_multiple_revisions_are_reported_without_secrets() -> None:
+    engine = _FakeEngine([_Scalar(1), _Rows([(WRONG_REVISION,), (EXPECTED_SCHEMA_REVISION,)])])
+    diagnostic = await SchemaGate().evaluate(engine)
+
+    rendered = str(diagnostic.as_dict()) + diagnostic.describe()
+    assert "secret" not in rendered
+    assert "postgresql://" not in rendered
+
+
 async def test_check_error_is_sanitized() -> None:
     engine = _FakeEngine(error=OSError("postgresql://user:secret@host/db refused"))
     diagnostic = await SchemaGate().evaluate(engine)
@@ -277,10 +310,57 @@ async def test_readiness_reports_compatible_schema() -> None:
     assert report["schema"]["status"] == STATUS_COMPATIBLE
 
 
+async def test_readiness_fails_closed_when_the_gate_was_never_evaluated() -> None:
+    checker = HealthChecker(postgres=_FakeClient(), schema=SchemaGate())
+    report = await checker.readiness()
+
+    assert report["status"] == "degraded"  # an unverified schema is not ready
+    assert report["dependencies"]["postgres"]["status"] == "ok"
+    assert report["schema"]["status"] == STATUS_NOT_EVALUATED
+    assert report["schema"]["reason"] == STATUS_NOT_EVALUATED
+    assert report["schema"]["expected_revision"] == EXPECTED_SCHEMA_REVISION
+    assert "actual_revision" not in report["schema"]
+
+
+async def test_readiness_reports_multiple_revisions_as_degraded() -> None:
+    gate = SchemaGate()
+    await gate.evaluate(
+        _FakeEngine([_Scalar(1), _Rows([(WRONG_REVISION,), (EXPECTED_SCHEMA_REVISION,)])])
+    )
+
+    report = await HealthChecker(postgres=_FakeClient(), schema=gate).readiness()
+
+    assert report["status"] == "degraded"
+    assert report["schema"]["reason"] == REASON_MULTIPLE_REVISIONS
+    assert report["schema"]["actual_revisions"] == [WRONG_REVISION, EXPECTED_SCHEMA_REVISION]
+    assert "actual_revision" not in report["schema"]
+
+
+async def test_readiness_without_a_gate_keeps_the_existing_contract() -> None:
+    report = await HealthChecker(postgres=_FakeClient()).readiness()
+
+    assert report["status"] == "ok"
+    assert "schema" not in report
+
+
+async def test_application_without_an_evaluated_gate_reports_degraded() -> None:
+    application = Application(_settings())
+    report = await application.health_checker().readiness()
+
+    assert application.schema.evaluated is False
+    assert report["status"] == "degraded"
+    assert report["schema"]["status"] == STATUS_NOT_EVALUATED
+    assert report["schema"]["expected_revision"] == EXPECTED_SCHEMA_REVISION
+
+    with pytest.raises(SchemaIncompatibleError):
+        application.require_schema()
+
+
 async def test_liveness_ignores_schema_state() -> None:
     gate = SchemaGate()
     await gate.evaluate(_FakeEngine(error=OSError("down")))
     assert HealthChecker(schema=gate).liveness()["status"] == "ok"
+    assert HealthChecker(schema=SchemaGate()).liveness()["status"] == "ok"
 
 
 # --- Integration: real PostgreSQL -------------------------------------------
@@ -476,6 +556,51 @@ async def test_integration_mismatched_revision_reports_both_revisions(
             report = await application.health_checker().readiness()
             assert report["status"] == "degraded"
             assert report["schema"]["actual_revision"] == WRONG_REVISION
+        finally:
+            await application.shutdown()
+    finally:
+        await _restore_revisions(db_engine, saved)
+
+
+async def test_integration_multiple_revisions_are_incompatible(db_engine: AsyncEngine) -> None:
+    """Two current heads are ambiguous even when one row matches the pin."""
+    url = db_engine.url.render_as_string(hide_password=False)
+    saved = await _snapshot_revisions(db_engine)
+    async with db_engine.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+            {"revision": WRONG_REVISION},
+        )
+
+    try:
+        engine = create_async_engine(url)
+        try:
+            diagnostic = await SchemaGate().evaluate(engine)
+            assert diagnostic.status == STATUS_INCOMPATIBLE
+            assert diagnostic.reason == REASON_MULTIPLE_REVISIONS
+            assert diagnostic.actual_revision is None
+            assert diagnostic.actual_revisions is not None
+            assert EXPECTED_SCHEMA_REVISION in diagnostic.actual_revisions
+            assert len(diagnostic.actual_revisions) == 2
+        finally:
+            await engine.dispose()
+
+        application = await _started(_settings(url), create_async_engine(url))
+        try:
+            assert application.started is True
+            assert application.schema.compatible is False
+            assert application.health_checker().liveness()["status"] == "ok"
+
+            report = await application.health_checker().readiness()
+            assert report["status"] == "degraded"
+            assert report["schema"]["reason"] == REASON_MULTIPLE_REVISIONS
+            assert report["schema"]["actual_revisions"] == [
+                EXPECTED_SCHEMA_REVISION,
+                WRONG_REVISION,
+            ]
+
+            with pytest.raises(SchemaIncompatibleError):
+                application.require_schema()
         finally:
             await application.shutdown()
     finally:
