@@ -3,7 +3,7 @@
 **Status:** Design / planning only. No implementation, migration, indexing, reconciliation,
 or database mutation is performed by this document.
 
-**Revision:** 3 (supersedes Revision 2). This is the single canonical plan; it is revised in
+**Revision:** 4 (supersedes Revision 3). This is the single canonical plan; it is revised in
 place rather than replaced by a competing document.
 
 | Revision | Date | Summary |
@@ -11,6 +11,7 @@ place rather than replaced by a competing document.
 | 1 | 2026-12-20 | Initial 10-section plan; proposed incremental indexing before snapshot membership; simple `active_run_id` FK; activation gating left implicit. |
 | 2 | 2026-12-20 | Corrected stage dependency (membership before incremental); explicit activation-eligibility contract; database-enforced branch-consistency composite FK; Online Chess adoption procedure; owner decisions OD-1…OD-7 recorded as **proposed, pending approval**. |
 | 3 | 2026-12-20 | **Critical reconciliation fix:** split reconciliation into two explicit scopes — candidate-snapshot reconciliation (Scope A) and active-snapshot reconciliation (Scope B) — so a failed-sync candidate can be repaired before activation without contradicting the activation contract. Corrected Stage 0 vs Stage 1 capability boundary (Stage 0 = sync-only activation, no durable reconciliation; Stage 1 = durable sync state + candidate/active reconciliation + failed-sync activation). Clarified `head_commit_sha` (observed head) vs `active_run_id` (served snapshot). Verified the Stage 0 composite FK against the real `0001_baseline` schema and the prefix-of-unique-index rule. Scoped orphan handling so historical and cross-repo/branch points are preserved. Added the eight acceptance tests and the Stage 0/1 capability separation. |
+| 4 | 2026-12-20 | **Qdrant snapshot identity fix:** verified the live payload carries **no `run_id`/`snapshot_id`** (§7.2), so payload filters are scope-level, not run-level. Replaced Revision 3's payload-based isolation claim with **PG-authoritative ownership resolution** before any deletion (§7.3–§7.6): a point is deleted only when it has no PG row and its payload scope matches the reconciled scope. Added historical-point deletion rules (§7.6), alternatives A/B/C with recommendation C (conservative reconciliation now; optional `run_id` payload as a gated forward enhancement, never a membership rule), the Stage 3 shared-chunk compatibility analysis (§7.12: chunk identity vs producing-run provenance vs snapshot membership vs active selection), owner decisions OD-8/OD-9, and acceptance tests 9–12. No PG schema change required. |
 
 ---
 
@@ -100,9 +101,14 @@ observed ~354 s batch → whole batch fails → run `failed`. The prior online-c
 8. **Reconciliation scope is ambiguous (Revision 3 correction).** Revision 2 used "PG chunks
    of the **active** snapshot" as the reconciliation source of truth. That contradicts the
    activation contract: a candidate run that failed vector sync is **not yet active**, so
-   reconciling "the active snapshot" never repairs the candidate's vectors, and the candidate
-   can never satisfy the activation precondition. Revision 3 splits reconciliation into two
-   explicit scopes (§7) to resolve this.
+    reconciling "the active snapshot" never repairs the candidate's vectors, and the candidate
+    can never satisfy the activation precondition. Revision 3 splits reconciliation into two
+    explicit scopes (§7) to resolve this.
+9. **Qdrant payload carries no run or snapshot identity (Revision 4 finding).** Points from two
+   runs over the same `(repository, branch, commit)` are indistinguishable by payload alone, and
+   the current `_is_orphan` rule deletes any point absent from the source regardless of PG
+   backing. Revision 4 adds PG-authoritative ownership resolution and the three-condition
+   deletion rule (§7.2–§7.6).
 
 ---
 
@@ -185,7 +191,7 @@ requires **identity and scope** checks:
 - **Scope agreement:** each point's payload `project_id`, `repository_id`, `branch_id`, and
   `commit_sha` match the chunk's and the run's values.
 - **No orphans within scope:** no Qdrant points exist **in the candidate's (or active) scope**
-  that are absent from PG. Points outside the scope are preserved (§7.4).
+  that are absent from PG. Points outside the scope are preserved (§7.5–§7.6).
 - **No missing points:** no PG chunk in the snapshot lacks its Qdrant point.
 
 A run whose counts match but whose identities or scopes disagree is **not** activatable.
@@ -403,6 +409,10 @@ under `RESTRICT` must be re-verified (§11).
 All revisions are hand-written Alembic (migration-strategy.md), operator-run via
 `uv run alembic upgrade head` from `services/code-memory/`, never auto-applied (ADR-006). The
 schema gate's `EXPECTED_SCHEMA_REVISION` is bumped only after the corresponding revision lands.
+
+**Revision 4 adds no PG schema change:** the reconciliation contract (§7) is enforced by
+application logic against existing tables. The optional Qdrant `run_id` payload field (§7.3,
+Alternative A) is not a PG migration and does not bump `EXPECTED_SCHEMA_REVISION`.
 `repository_branches` is small, so the added column/FK is low-locking; the `indexing_runs`
 unique constraint on a non-empty table should be reviewed for locking impact
 (`NOT VALID` + `VALIDATE CONSTRAINT` where appropriate).
@@ -432,12 +442,12 @@ unique constraint on a non-empty table should be reviewed for locking impact
 
 ---
 
-## 7. PostgreSQL/Qdrant consistency and reconciliation (Revision 3 critical fix)
+## 7. PostgreSQL/Qdrant consistency and reconciliation (Revisions 3–4)
 
 **Hard constraint:** a PostgreSQL transaction cannot include Qdrant operations. Consistency is
 **eventual**, achieved by ordered, idempotent, resumable steps plus reconciliation (ADR-001).
 
-### 7.1 The Revision 2 defect
+### 7.1 The Revision 2 defect and the Revision 3 residual ambiguity
 
 Revision 2 used **"PG chunks of the active snapshot"** as the reconciliation source of truth.
 This contradicts the activation contract: a candidate run that failed vector sync is **not yet
@@ -445,57 +455,198 @@ active**, so reconciling "the active snapshot" never touches the candidate's vec
 candidate can never satisfy activation precondition §3.4(5). Revision 3 resolves this by
 defining **two explicit reconciliation scopes**.
 
-### 7.2 Scope A — Candidate-snapshot reconciliation
+**Revision 3 residual ambiguity (fixed by Revision 4).** Revision 3 claimed the reconciler is
+"is scoped by the candidate's `run_id` / payload filter". The actual Qdrant payload carries
+**no `run_id` and no `snapshot_id`** (§7.2), so a payload filter isolates by
+`repository_id`/`branch_id`/`commit_sha` but **cannot isolate by run**. Two runs over the same
+`(repository, branch, commit)` produce points with identical payload scope and different chunk
+UUIDs; the payload alone cannot tell them apart, and the current `_is_orphan` logic deletes any
+point absent from the source regardless of PG backing. Revision 4 replaces the payload-based
+isolation claim with **PG-authoritative ownership resolution** before any destructive operation
+(§7.3–§7.6).
+
+### 7.2 Actual Qdrant payload findings (Revision 4, verified read-only)
+
+Verified against the live `code_chunks` collection (1184 points, read-only scroll) and the
+write path (`repository_indexer.py` `_flush` L339–351; `writepath.py` L130–134;
+`uuid-qdrant-contract.md` payload table):
+
+| Payload field | Source | Present |
+| --- | --- | --- |
+| `id` (point id = chunk UUIDv7 string) | `writepath.py` | yes |
+| `project_id`, `repository_id`, `branch_id`, `commit_sha` | `_flush` | yes |
+| `file_path`, `language`, `content_hash` | `_flush` | yes |
+| `embedding_model`, `embedding_dimensions` | `writepath.py` L133–134 | yes |
+| `run_id` / `snapshot_id` | — | **no** |
+
+Observed live payload keys (sample point): `branch_id`, `commit_sha`, `content_hash`,
+`embedding_dimensions`, `embedding_model`, `file_path`, `id`, `language`, `project_id`,
+`repository_id`.
+
+Consequences:
+
+1. **Payload scope is (project, repository, branch, commit) — not run.** A payload filter can
+   exclude other repositories, branches, and commits, but it cannot separate two runs over the
+   same commit.
+2. **The ambiguity case.** Two runs R1 (older) and R2 (newer/candidate) index the same
+   repository, branch, and commit. `insert_chunks` assigns a fresh `uuid7` per row
+   (`chunks.py`), so R1 and R2 hold **different chunk UUIDs** for overlapping content, while
+   their points carry **identical** `repository_id`/`branch_id`/`commit_sha`. A Scope A
+   reconciliation over R2 encounters R1's points: their ids are absent from R2's expected set,
+   yet they are **not orphans** — they are backed by R1's PG rows.
+3. **The current reconciler would delete them.** `QdrantReconciler._is_orphan`
+   (`reconcile.py` L90–95) treats every point absent from the source as an orphan
+   (`record is None → True`) and deletes it, regardless of whether a PG row backs it. With a
+   candidate- or active-scoped source, historical same-scope points are misclassified today.
+   The reconciler is still unwired in production, so this is a design defect, not observed drift.
+4. **The only reliable discriminator today is the point id resolved against PG.** A point whose
+   id matches a `code_chunks` row belongs to that row's producing run (the composite provenance
+   FK enforces repo/branch consistency); a point whose id has **no** PG row is a true orphan.
+
+### 7.3 Safe alternatives and recommendation (Revision 4)
+
+**Alternative A — snapshot/run identity in the payload.** Add `run_id` (or `snapshot_id`) to
+every point payload.
+
+- *Candidate filtering:* direct — filter by `run_id == candidate_run_id`; historical points are
+  distinguishable without PG lookups.
+- *Existing points:* the 1184 existing points lack the field. Either backfill (re-upsert every
+  point; vector data unchanged, but a full collection rewrite) or treat a missing field as
+  "unknown run" and fall back to PG resolution.
+- *Payload updates:* the write path must always emit the field going forward; a mixed fleet
+  (some points with, some without) makes filtering conditional.
+- *Stage 3 insufficiency:* a shared chunk has **one producing run** but **many snapshot
+  memberships**. A scalar `run_id` encodes producing-run provenance, not membership; filtering
+  by `run_id == <snapshot's run>` would wrongly exclude a legitimately shared chunk produced by
+  an older run. `snapshot_id` as a scalar is rejected for the same reason — membership is a
+  relation, not a scalar. `run_id` alone is therefore **not sufficient** once Stage 3 lands.
+
+**Alternative B — conservative reconciliation (no payload change).** Keep the payload schema;
+prohibit destructive deletion whenever ownership is ambiguous.
+
+- *Missing points* (in expected set, no Qdrant point) are **backfilled** — additive, always safe.
+- *Mismatched points* (id in expected set, payload/content disagree) are **repaired by re-embed
+  + upsert** from the authoritative PG chunk — never blind-deleted.
+- *Unexpected points* (id not in expected set) are resolved against PG in one batched query:
+  - PG row exists → historical, shared, or other-scope → **preserve**.
+  - No PG row and payload scope matches the reconciled scope → true orphan → **delete**.
+  - No PG row and payload scope differs → out of scope → **preserve** and report.
+  - Ambiguous (lookup failure, or payload contradicts the PG row) → **preserve** and report.
+- *Cost:* one batched PG lookup per reconciliation instead of run-level Qdrant filtering; the
+  scroll is payload-scoped (repo/branch/commit) to bound the working set — that filter **is**
+  supported.
+
+**Alternative C — recommended synthesis: B now, A as a gated forward enhancement.**
+
+- Adopt **B's conservative, PG-authoritative ownership resolution** as the reconciliation
+  contract for **all stages** (§7.4–§7.6). It is safe with existing data, requires no backfill,
+  and keeps PG the single source of truth (ADR-001).
+- Optionally add `run_id` (**producing-run provenance**) to the payload **going forward**, so
+  new points carry it; enable run-level payload filtering only for points that have the field,
+  falling back to B for points without it. Backfill of existing points is optional (OD-9).
+- Never use payload `run_id` as a **membership/ownership** rule in Stage 3+; shared chunks are
+  reconciled by PG membership (§7.12).
+
+**Recommendation:** Alternative C. B is the binding contract; A is an optional optimization that
+must not be mistaken for a membership model.
+
+### 7.4 Scope A — Candidate-snapshot reconciliation (contract)
 
 Reconciles a **candidate** run/snapshot that is not yet active. It is the prerequisite for
-activating a failed-sync candidate in Stage 1.
+activating a failed-sync candidate in Stage 1 (§3.7).
 
-- **Explicit selection:** repository + branch + candidate run (hence the candidate's expected
-  chunk membership = `code_chunks` rows with `run_id = candidate_run_id`).
-- **Source of truth in PG:** the candidate's expected chunk membership **only** — not the
-  active snapshot, not other runs.
-- **Operations:**
-  - **Backfill** missing candidate vectors (PG chunks with no Qdrant point).
-  - **Verify** point identity (Qdrant point id == chunk UUID) and **all required payload
-    fields** (`project_id`, `repository_id`, `branch_id`, `commit_sha`) against the chunk and
-    run.
-  - **Detect** unexpected points **within the candidate's scope** (in-scope Qdrant points with
-    no matching PG chunk).
-- **Isolation:** never touch other repositories, branches, or snapshots. The reconciler is
-  scoped by the candidate's `run_id` / payload filter so out-of-scope points are preserved.
-- **Result recording:** the reconciliation outcome is recorded **independent of the indexing
-  execution status**. The run's `status` stays `failed`; repair does not rewrite it (§3.6).
-- **Activation gate:** activation is permitted only after **all** eligibility checks in §3.4
-  pass, including a successful Scope A reconciliation.
+1. **Select the snapshot:** repository + branch + candidate `run_id`, given explicitly by the
+   operator or scheduler. The candidate's expected chunk set is exactly the `code_chunks` rows
+   with `run_id = candidate_run_id` (Stage 3+: the candidate snapshot's `snapshot_chunks`
+   membership, which may include chunks produced by older runs).
+2. **Identify expected Qdrant points:** for each expected chunk, the expected point id is the
+   chunk's UUIDv7 (`code_chunks.id`, stringified); expected payload scope is the candidate run's
+   `project_id`, `repository_id`, `branch_id`, `commit_sha`, plus the chunk's `file_path`,
+   `language`, `content_hash`.
+3. **Scroll with a payload pre-filter:** filter the Qdrant scroll by `repository_id`,
+   `branch_id`, and `commit_sha` (and `project_id`) to bound the working set. **This filter is
+   scope-level, not run-level** — the payload carries no `run_id`, so points of other runs over
+   the same commit remain in the working set (§7.2).
+4. **Missing detection:** an expected chunk whose point id is absent is **missing** → backfill by
+   re-embed + upsert through the write path (idempotent).
+5. **Mismatch detection:** a point whose id **is** in the expected set but whose payload scope
+   fields or `content_hash` disagree with the PG chunk/run is **mismatched** → repair by re-embed
+   + upsert with the authoritative PG values.
+6. **Unexpected-point classification:** a point whose id is **not** in the expected set is
+   resolved against PG in one batched query by chunk id:
+   - PG row exists → historical (a different run of the same repo/branch/commit) or any
+     non-membership row → **preserve**.
+   - No PG row and payload scope matches the reconciled scope → **true orphan in scope** →
+     delete.
+   - No PG row and payload scope differs → **out of scope** → preserve and report.
+   - Ambiguous (lookup failure; payload contradicts the PG row) → **preserve** and report.
+7. **Deletion rule:** delete only points satisfying all three §7.6 conditions. Everything else
+   is preserved.
+8. **Isolation:** other repositories, branches, and commits are excluded by the payload
+   pre-filter; other runs over the same commit are preserved by the PG resolution in step 6 —
+   **not** by the payload filter, which cannot see runs (§7.2).
+9. **Result recording:** the reconciliation outcome is recorded **independent of the indexing
+   execution status**; the run's `status` stays `failed` (§3.6).
+10. **Activation gate:** activation is permitted only after **all** eligibility checks in §3.4
+    pass, including a successful Scope A reconciliation.
 
-### 7.3 Scope B — Active-snapshot reconciliation
+### 7.5 Scope B — Active-snapshot reconciliation (contract)
 
-Reconciles the **currently active** snapshot (the one referenced by
-`repository_branches.active_run_id`).
+Reconciles the **currently active** snapshot referenced by `repository_branches.active_run_id`.
 
-- **Source of truth:** PG chunks of the active snapshot's membership (`run_id == active_run_id`,
-  or the membership join in Stage 3+).
-- **Operations:** verify expected points and payload scope; **repair** missing or mismatched
-  points.
-- **Orphan handling (scoped):** points **within the active snapshot's scope** that have no PG
-  row are deleted. Points belonging to **historical snapshots** (other runs of the same
-  repo/branch) and **other repos/branches** are **out of scope and preserved** — they are
-  **not** deleted. This corrects Revision 2's unscoped "delete points whose PG row is gone".
+1. **Select the snapshot:** resolve the branch's `active_run_id`; the expected chunk set is the
+   active snapshot's membership (`run_id = active_run_id` before Stage 3; the
+   `snapshot_chunks` membership from Stage 3 on).
+2. **Identify expected points:** as §7.4 step 2, using the active run's scope.
+3. **Payload pre-filter:** as §7.4 step 3 (scope-level, not run-level).
+4. **Missing and mismatched points:** as §7.4 steps 4–5 (backfill; repair by re-embed + upsert).
+5. **Unexpected-point classification:** as §7.4 step 6, with one addition: a point whose PG row
+   belongs to **another run of the same repo/branch** is **historical** → preserve. A point whose
+   PG row belongs to another repo/branch is out of scope → preserve and report.
+6. **Deletion rule:** identical to §7.4 step 7 / §7.6. This corrects Revision 2's unscoped
+   "delete points whose PG row is gone", and makes Revision 3's in-scope orphan rule precise:
+   deletion requires the **absence of a PG row** and a **matching payload scope**, not mere
+   absence from the source.
+7. **Ambiguity:** preserve and report; never delete on ambiguity.
 
-### 7.4 Verification vs repair; observable outcomes
+### 7.6 Historical-point deletion rules (Revision 4)
+
+A Qdrant point may be deleted **only** when **all** of the following hold:
+
+1. Its id is **not** in the expected set of the scope being reconciled.
+2. **No `code_chunks` row exists** for that id — it is a true orphan, not a historical or shared
+   chunk.
+3. Its payload scope (`project_id`, `repository_id`, `branch_id`, `commit_sha`) **matches** the
+   reconciled scope.
+
+Corollaries:
+
+- **Never** delete a historical point merely because it is absent from the currently active
+  snapshot: its PG row exists, so rule 2 fails.
+- **Never** delete a point belonging to another repository, branch, or commit: its payload scope
+  differs, so rule 3 fails (the pre-filter also excludes it).
+- **Never** delete a point whose payload contradicts its PG row without first reporting the
+  drift: repair the payload, do not delete the vector.
+- **Never** claim run-level isolation from a payload filter: the payload carries no `run_id`
+  (§7.2). Run-level separation is achieved by PG resolution, or — if the optional Alternative A
+  field is adopted — by the `run_id` field for points that carry it.
+- Deletion is idempotent and convergent: re-running reconciliation with the same scope yields
+  the same outcome.
+
+### 7.7 Verification vs repair; observable outcomes
 
 Reconciliation is **verify + repair** (two-phase), idempotent and interruptible:
 
 1. **Verify:** detect missing points, mismatched payloads, and unexpected points **within the
    explicitly selected scope**.
-2. **Repair:** backfill missing points; delete unexpected points **in scope**; correct
-   mismatched payloads.
+2. **Repair:** backfill missing points; delete unexpected points **only when all three §7.6
+   conditions hold**; repair mismatched payloads by re-embed + upsert (never blind delete).
 
 Observable outcomes are a reconciliation record/summary (scanned, verified, repaired, failed)
 that is **independent of run status**. **Count parity alone is not sufficient** — identity and
 scope agreement must also hold (§3.5).
 
-### 7.5 Write sequence (per run)
+### 7.8 Write sequence (per run)
 
 1. **PG first** (uuid-qdrant-contract.md §3): persist run + chunks (+ snapshot membership from
    Stage 3) in one PG transaction; commit.
@@ -503,7 +654,7 @@ scope agreement must also hold (§3.5).
 3. **Mirror deletions** for files dropped from the snapshot (or defer to reconciliation).
 4. **Activate** the snapshot (PG pointer update) once §3.4 eligibility holds.
 
-### 7.6 Failure handling
+### 7.9 Failure handling
 
 - *Partial embedding failure* → record durable per-run sync state (Stage 1); activation is
   gated on completeness, not on "zero sync errors."
@@ -512,19 +663,54 @@ scope agreement must also hold (§3.5).
 - *Orphaned / missing vectors* → detected by the appropriate scope (A for a candidate, B for
   the active snapshot).
 
-### 7.7 Recovery on restart (wire `QdrantReconciler`)
+### 7.10 Recovery on restart (wire `QdrantReconciler`)
 
 - **Scope A:** reconcile the candidate against the candidate's expected membership (Stage 1).
 - **Scope B:** reconcile the active snapshot against the active membership (Stage 1).
-- Both use a **repo- and scope-scoped source** so other repositories', branches', and
-  historical snapshots' points are not deleted.
+- Both use a **repo- and scope-scoped source** (payload pre-filter on repo/branch/commit) and
+  **PG-authoritative ownership resolution** before deletion (§7.4–§7.6), so other
+  repositories', branches', and historical snapshots' points are not deleted.
+- The current `_is_orphan` rule ("absent from source → delete", `reconcile.py` L90–95) must be
+  replaced by the §7.6 three-condition rule.
 - Idempotent and interruptible; scheduled via `reconcile_interval_seconds` (currently `0` =
   disabled) or run on demand.
 
-### 7.8 Durable retry state
+### 7.11 Durable retry state
 
 Replace in-memory `_failed_records` (`writepath.py` L76, L183–208) with a persisted record so a
 restart can resume rather than re-do everything (Stage 1).
+
+### 7.12 Stage 3 shared-chunk compatibility (Revision 4)
+
+Four distinct concepts must not be conflated:
+
+| Concept | Carried by | Cardinality |
+| --- | --- | --- |
+| **Chunk identity** | `code_chunks.id` (UUIDv7) = Qdrant point id | one row, one point, immutable |
+| **Producing-run provenance** | `code_chunks.run_id` (+ composite provenance FK) | exactly one producing run per chunk |
+| **Snapshot membership** | Stage 3 `snapshot_chunks (snapshot_id, chunk_id)` | many snapshots may reference one chunk |
+| **Active snapshot selection** | `repository_branches.active_run_id` → the snapshot produced by that run | one active per branch |
+
+Consequences for reconciliation:
+
+- A **shared chunk** (unchanged content reused across snapshots) has one producing run —
+  possibly an **older** one — but is a member of **multiple** snapshots, including the newer
+  one.
+- A naive ownership rule "a point belongs to snapshot S iff its payload `run_id` equals S's
+  producing run" would classify a shared chunk produced by an older run as **not belonging** to
+  the newer snapshot, and — under source-only logic — delete it as an orphan. **Wrong.**
+- Under the §7.6 rule the shared point survives: its id **is** in the newer snapshot's expected
+  set (via membership), so it is never "unexpected"; and even if it were, its PG row exists
+  (rule 2) and its scope matches (rule 3).
+- **Backfill under sharing:** a chunk in a new snapshot's membership whose point is absent is
+  backfilled (re-embed + upsert); the same point id serves every snapshot that references it.
+- **Deletion under sharing:** a point is deleted only when no PG row exists (§7.6 rule 2),
+  regardless of how many snapshots referenced it. Excluding a deleted file from the active
+  membership removes it from **membership**, not from PG — its row and point are preserved for
+  history (OD-3).
+- If the optional `run_id` payload field (Alternative A) is adopted, it records **producing-run
+  provenance only**; membership filtering stays in PG. A scalar `snapshot_id` payload field is
+  rejected for the same reason: membership is a relation, not a scalar.
 
 ---
 
@@ -569,8 +755,10 @@ practical for a development tool; no production-grade distributed infrastructure
 ### Stage 1 — Durable vector-sync state and candidate/active reconciliation
 
 - **Scope:** persist sync outcome per run; wire `QdrantReconciler` with **both** scopes —
-  candidate-snapshot reconciliation (Scope A, §7.2) and active-snapshot reconciliation
-  (Scope B, §7.3); durable retry replacing in-memory state.
+  candidate-snapshot reconciliation (Scope A, §7.4) and active-snapshot reconciliation
+  (Scope B, §7.5); **PG-authoritative ownership resolution before deletion (§7.6)**, replacing
+  the current "absent from source → delete" rule (`reconcile.py` `_is_orphan`); durable retry
+  replacing in-memory state.
 - **Failed-sync activation:** allow a previously failed-sync run to become **explicitly
   activatable** after a successful Scope A candidate reconciliation, **never rewriting
   execution status** (§3.7).
@@ -580,7 +768,8 @@ practical for a development tool; no production-grade distributed infrastructure
 - **Application changes:** `QdrantSyncService` persists failures; `QdrantReconciler` wired with
   repo- and scope-scoped sources for Scope A and Scope B; reconciliation on interval/on demand.
 - **Failure and recovery:** restart → reconciliation backfills missing points and removes
-  orphan/mismatched points **within scope**; no dependency on in-memory retry state.
+  **true orphans per §7.6** (no PG row + matching payload scope); mismatched points are repaired,
+  not blindly deleted; no dependency on in-memory retry state.
 - **Tests and acceptance:** see §10 (tests 3, 4, 5, 8).
 - **Dependencies:** Stage 0 (the active pointer defines the Scope B source; the candidate
   pointer/run defines the Scope A source).
@@ -681,7 +870,7 @@ no durable reconciliation, so the audit is **verification-only**:
   the candidate's vectors without reconciliation.
 - Therefore, under Stage 0 the audit **verifies** the chunks and vectors and **documents the
   gap**; it does **not** activate. Activation of this failed-sync run requires **Stage 1**
-  (Scope A candidate reconciliation, §7.2, §3.7) **or** a fresh re-index that succeeds.
+  (Scope A candidate reconciliation, §7.4, §3.7) **or** a fresh re-index that succeeds.
 - Only after **all** checks in §9.1 pass **and** Stage 1 candidate reconciliation succeeds may
   the run be considered for **explicit activation** (§3.7, OD-1/OD-2):
   - Set `repository_branches.active_run_id` to `01a28f2c-…` (PG-only, idempotent).
@@ -696,7 +885,7 @@ it current. Re-indexing is **not** performed as part of adoption.
 
 ---
 
-## 10. Acceptance tests (Revision 3)
+## 10. Acceptance tests (Revisions 3–4)
 
 The following acceptance tests cover the corrected reconciliation and activation design. They
 map to the stages in §8.
@@ -710,7 +899,11 @@ map to the stages in §8.
 | 5 | Reconciling one repo doesn't affect another | 1 | Scope A/B reconciliation of repo X leaves repo Y's points untouched (scope-scoped source). |
 | 6 | Active snapshot remains available when a candidate fails | 0 | A failed candidate does not displace the active snapshot; search still serves the active run. |
 | 7 | Head advancing doesn't change active snapshot | 0 | Advancing `head_commit_sha` (observed HEAD) leaves `active_run_id` unchanged; retrieval still serves the previous active snapshot. |
-| 8 | Historical vectors not incorrectly deleted | 1 | Scope B orphan handling deletes only in-scope orphans; points from historical snapshots and other repos/branches are preserved. |
+| 8 | Historical vectors not incorrectly deleted | 1 | Scope B deletes only points satisfying all three §7.6 conditions; points from historical snapshots and other repos/branches are preserved. |
+| 9 | Two runs, same repo/branch/commit | 1 | Scope A reconciliation of the newer run preserves the older run's points even though payload scope is identical and the payload carries no run identity; preservation comes from PG resolution (§7.6 rule 2), not the payload filter. |
+| 10 | True orphan vs historical point | 1 | A point with no PG row and matching payload scope is deleted; a point backed by a PG row (historical run) is preserved; out-of-scope points are untouched. |
+| 11 | Shared chunk across snapshots | 3 | A chunk produced by an older run but in the newer snapshot's membership is neither deleted nor re-embedded during the newer snapshot's reconciliation; retrieval serves it through membership. |
+| 12 | Payload/PG scope drift | 1 | A point whose payload scope contradicts its PG row is reported and payload-repaired, not deleted. |
 
 Stage order remains: **0** pointer + retrieval → **1** durable sync + candidate/active
 reconciliation → **2** embedding reliability → **3** membership + chunk reuse → **4** Git
@@ -727,13 +920,15 @@ before the corresponding work proceeds.
 
 | ID | Proposed decision | Status | Affects |
 | --- | --- | --- | --- |
-| **OD-1** | A failed-sync run may be explicitly activated **only after** complete verification (§3.4) and a successful Stage 1 candidate reconciliation (§7.2). | **Proposed — pending approval** | §3.7, Stage 0/1 activation gating |
+| **OD-1** | A failed-sync run may be explicitly activated **only after** complete verification (§3.4) and a successful Stage 1 candidate reconciliation (§7.4). | **Proposed — pending approval** | §3.7, Stage 0/1 activation gating |
 | **OD-2** | Audit and potentially adopt the existing Online Chess run `01a28f2c-…` rather than re-indexing it; the audit is verification-only under Stage 0 and must not assume Stage 1 infra. | **Proposed — pending approval** | §9 |
-| **OD-3** | Preserve historical chunk data; exclude superseded snapshots from ordinary search; do not treat non-active points as disposable. | **Proposed — pending approval** | §3.8, §6, §7.3 |
+| **OD-3** | Preserve historical chunk data; exclude superseded snapshots from ordinary search; do not treat non-active points as disposable. | **Proposed — pending approval** | §3.8, §6, §7.5–§7.6 |
 | **OD-4** | Defer detached-HEAD indexing support; reject it initially. | **Proposed — pending approval** | §4.5, Stage 4 |
 | **OD-5** | Same-commit indexing is a no-op by default; explicit force is available. | **Proposed — pending approval** | §4.5, Stage 4 |
 | **OD-6** | Historical search is deferred; ordinary search uses only the active snapshot. | **Proposed — pending approval** | §6 |
 | **OD-7** | Approve the Stage 0 migration only after its corrected schema contract is documented; later migrations require separate review and approval. | **Proposed — pending approval** | §5, all stages |
+| **OD-8** | Reconciliation deletes a Qdrant point only when it has no PG row and its payload scope matches the reconciled scope (§7.6); PG is the sole ownership authority, and payload filters provide scope-level, not run-level, isolation. | **Proposed — pending approval** | §7, Stage 1 |
+| **OD-9** | Optionally add `run_id` (producing-run provenance) to the Qdrant payload going forward; backfill of existing points is optional; the field is never a membership rule (§7.3, §7.12). | **Proposed — pending approval** | §7.3, §7.12 |
 
 ### 11.2 Remaining owner decisions still open
 
@@ -743,6 +938,8 @@ before the corresponding work proceeds.
   `active_snapshot_id` (recommend keeping `active_run_id`, §5.3).
 - Whether mirror-deletion of dropped Qdrant points is performed eagerly or left to
   reconciliation cleanup (§4.2, OD-3).
+- Whether to backfill existing Qdrant points with the optional `run_id` field (OD-9), or leave
+  them without it and rely on PG resolution (§7.3).
 
 ### 11.3 Unresolved technical questions (verify before implementation)
 
@@ -752,6 +949,8 @@ before the corresponding work proceeds.
 - Deletion ordering under the circular branch↔run FK with `RESTRICT` policies (§5.2).
 - Concrete batch-sizing and per-record-fallback policy for the embedding provider (Stage 2).
 - Qdrant over-fetch factor needed to avoid limit exhaustion under PG-side snapshot filtering (§6).
+- If OD-9 is adopted, whether a Qdrant payload index on `run_id` is required for filter
+  performance, and how points without the field are treated in filtered queries (§7.3).
 
 ---
 
@@ -759,7 +958,7 @@ before the corresponding work proceeds.
 
 Documentation changes made by this task:
 
-- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this Revision 3 plan).
+- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this Revision 4 plan).
 - **Updated (if title/description changed):** `docs/architecture/README.md` contents table.
 
 No application source, tests, dependencies, migrations, database records, Qdrant collections,
