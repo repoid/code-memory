@@ -29,6 +29,7 @@ strict ownership isolation, and PostgreSQL as the authoritative store backed by 
 | [decisions.md](decisions.md) | ADRs ADR-001 … ADR-006 (key decisions and rationale) |
 | [open-questions.md](open-questions.md) | Items requiring owner approval before or during CM-02-M2 |
 | [cm-02-m2-plan.md](cm-02-m2-plan.md) | Proposed implementation breakdown for the next milestone |
+| [incremental-indexing-plan.md](incremental-indexing-plan.md) | Incremental indexing & snapshot consistency plan (design only; revised in place) |
 
 ## System context (grounded in the current repository)
 
