@@ -39,6 +39,10 @@ availability claim clusters), REV-02 (existing-reconciler accuracy note, §A.2),
 page returned HTTP 403 or similar). Search snippets and Wayback captures are not treated as
 equivalent to current official documentation.
 
+A subsequent 2026-12-20 pass applied MB-REV-01 (migration verification criteria, §G.1
+step 5), MB-REV-02 (partial update as an optional capability, §C.1/C.2 and §H.1/H.2), and
+MB-REV-03 (Redis version consistency between §D.6 and the §D.7 matrix).
+
 ---
 
 ## A. Actual current-state assessment [repo fact]
@@ -230,7 +234,6 @@ Modules likely to change (identified, not modified by this task):
 | `health()` | Reachability + configured index/collection status; never creates |
 | `ensure_collection(name, vector_config)` | Create or validate (size, distance); mismatch → explicit error (mirrors `CollectionConfigError`) |
 | `upsert(collection, records)` | Idempotent by id; batch accepted |
-| `update(collection, id, vector/payload)` | Partial update where provider supports; else `CapabilityError` |
 | `delete(collection, ids)` | Mirrors PG delete; idempotent |
 | `get_by_ids(collection, ids, with_vectors=True)` | Retrieve by id incl. vector values — **required for migration transfer** |
 | `batch(collection, ops)` | Batched upsert/delete where supported |
@@ -249,6 +252,7 @@ collection, record ids, and stage — preserving `SyncFailure`/`DeleteSummary` s
 | Dense vector search | **Mandatory** | All six providers |
 | Metadata filtering | **Mandatory** | Scope isolation depends on it (OD-8) |
 | CRUD (upsert/delete/get-by-id) | **Mandatory** | Write path and reconciliation depend on it |
+| Partial update (`update(collection, id, vector/payload)`) | Optional | Sync semantics require only idempotent `upsert` (`sync/writepath.py`); exposed via an extension interface where the provider supports it; unsupported → `CapabilityError`, never a silent downgrade or a claimed support |
 | Batch operations | **Mandatory interface**; batched *performance* optional | Correctness via per-record fallback |
 | Sparse vectors | Optional | Provider-specific (Qdrant sparse, Redis sparse?) |
 | Hybrid search | Optional | Qdrant query API, Vespa, Redis FT.HYBRID, MongoDB $rankFusion |
@@ -260,8 +264,10 @@ collection, record ids, and stage — preserving `SyncFailure`/`DeleteSummary` s
 
 Rules: `capabilities()` reports per-backend support; unsupported operations raise
 `CapabilityError` naming the operation and backend — never a silent fallback or a fake
-success. Extension interfaces (e.g. `HybridSearchBackend`, `SparseVectorBackend`) extend,
-never replace, the mandatory contract.
+success. Mandatory synchronization semantics rely on idempotent `upsert` and `delete`
+alone; partial update is never required for correctness. Extension interfaces (e.g.
+`HybridSearchBackend`, `SparseVectorBackend`, `PartialUpdateBackend`) extend, never
+replace, the mandatory contract.
 
 ---
 
@@ -555,7 +561,7 @@ registries on 2026-12-20. Anything not confirmed by an official source is marked
 |---|---|---|---|---|---|---|
 | License | Apache-2.0 | Apache-2.0 core (PyPI [unverified]) | Apache-2.0 | PostgreSQL License | SSPL v1 (Community); drivers Apache-2.0 | AGPLv3 / RSALv2 / SSPLv1 (tri-choice) |
 | Deployment | Docker server | Embedded library | Docker server (4 GB+ RAM) | PG extension | Docker server / Atlas | Docker server (independent instance) |
-| Current version | 1.20.4 | 0.42.1 | 8.804.15 | 1.0.0 (PG 15+) | 9.0 | 8.12.0 |
+| Current version | 1.20.4 | 0.42.1 | 8.804.15 | 1.0.0 (PG 15+) | 9.0 | 8.12.2 |
 | Max dense dims | 65,536 | not stated [unverified] | not stated [unverified] | 2,000 indexed (16,000 stored); 64,000 via bit | 8,192 | not stated [unverified] |
 | ANN index | HNSW (OSS cluster) | IVF_*, IVF_HNSW_* | HNSW (modified) | HNSW, IVFFlat; exact default | HNSW (ANN) / ENN | HNSW, FLAT, SVS-VAMANA |
 | Quantization | scalar/binary/product/TurboQuant + rescore | IVF_PQ/SQ/RQ (index-level) | binarization; int8/bbq [unverified] | halfvec, binary_quantize + rerank | [unverified] | SQ8 (in-memory), INT8/BFLOAT16 types |
@@ -567,6 +573,11 @@ registries on 2026-12-20. Anything not confirmed by an official source is marked
 | HA / replication | OSS clustering (resharding cloud-only) | optimistic concurrency (retry) | redundancy + replicas | PG replicas; Citus/PgDog | replica sets / Atlas | Sentinel or Cluster; cluster-wide FT.SEARCH |
 | Python client | qdrant-client (already pinned) | lancedb | pyvespa | pgvector-python / existing asyncpg | pymongo | redis-py ft() / redisearch-py |
 | Operational weight | medium | low (embedded) | high | low (same PG) | medium-high (Atlas CLI for self-managed) | low-medium (RAM-bound) |
+
+Version-column note: the "Current version" row lists the latest OSS release verified
+2026-12-20 (Redis 8.12.2, patch 2026-12-08 — §D.6). Capability claims cite their own
+independently verified versions and are not implied by this row — e.g., Redis `FT.HYBRID`
+OSS availability is verified against the 8.4.0 GA release (§D.6), not against 8.12.2.
 
 **Summary assessment** [recommendation]: Qdrant remains the default; LanceDB is the
 recommended second backend for single-node profiles; pgvector is the recommended path
@@ -699,7 +710,26 @@ These are separate operations and must not be conflated; no permanent dual-write
    explicit model/dimension change.
 4. Transfer vectors + payload metadata (id, scope fields, `embedding_model`,
    `embedding_dimensions`) to the target backend; preserve point/chunk ids exactly.
-5. Verify ids and counts (source vs target vs PG `code_chunks`).
+5. Verify by **exact id-set comparison**, not aggregate counts. The PG-first write path
+   can legitimately leave chunks without vectors (failed embedding or upsert recorded as
+   `SyncFailure`), so `source vector count == target vector count == PG code_chunks count`
+   is **not** the pass criterion. The verification model distinguishes:
+   - **Expected set** — all `code_chunks` ids within the migration scope, read from
+     PostgreSQL (authoritative per OD-8), including historical and shared chunks (OD-3).
+   - **Retrieved set** — expected ids for which step 2 returned vectors.
+   - **Transferred set** — expected ids confirmed present on the target backend **by id**
+     (`get_by_ids` against the target), not merely counted.
+   - **Missing source vectors** — expected ids without a source vector: re-embedded per
+     step 3 or explicitly exception-handled; never silently passed as verified.
+   - **Unexpected source points** — points present in the source but absent from the
+     expected set: enumerated and flagged for reconciliation against PG (§7.6 semantics);
+     PG remains authoritative (OD-8/OD-9 — membership authority stays in PG, no `run_id`
+     payload). No deletion during migration (step 9, §G.3); reconciliation itself is a
+     separate later operation, not part of migration verification.
+   - **Preservation** — historical and shared chunks migrated and preserved (OD-3/OD-8);
+     no point deleted during migration.
+   Pass criterion: transferred set == expected set − explicitly exception-handled missing
+   set, with unexpected source points enumerated (not deleted).
 6. Verify vector dimensions and distance metric on the target index config.
 7. Verify embedding model compatibility (payload model field == configured model).
 8. Verify retrieval correctness: sample queries against target return PG-hydrated results
@@ -735,14 +765,16 @@ existing tables (a migration-progress record would need its own approval, §L).
 One parameterized suite executed against every backend in isolated environments:
 
 - Connection and health (missing vs present index reporting).
-- CRUD: upsert, update, delete, get-by-id (with vectors), idempotent re-upsert.
+- CRUD: upsert, delete, get-by-id (with vectors), idempotent re-upsert. Partial update
+  is an optional capability (§C.2), tested per provider in §H.2 — not in this shared
+  mandatory suite.
 - Batch operations and per-record fallback on partial failure.
 - Metadata filtering: scope fields (`project_id`, `repository_id`, `branch_id`,
   `commit_sha`) enforce isolation exactly as Qdrant payload filters do today.
 - Vector dimensions (1024) and distance metric (Cosine) validation; mismatch → explicit error.
 - Search correctness: known-vector nearest-neighbor sanity; filtered search never returns
   out-of-scope hits.
-- Updates and deletes propagate; deleted ids not retrievable.
+- Upsert overwrites and deletes propagate; deleted ids not retrievable.
 - Duplicate handling: same id upserted twice → single record.
 - Partial failures: embedding failure and store failure produce `SyncFailure` equivalents;
   retry succeeds and clears tracking (mirrors `retry_failed` semantics).
@@ -754,7 +786,8 @@ One parameterized suite executed against every backend in isolated environments:
 ### H.2 Provider-specific integration tests
 
 Per-backend tests for declared capabilities only (sparse, hybrid, FTS, quantization,
-cluster/distributed behavior where the provider supports them), plus persistence/recovery
+partial update, cluster/distributed behavior where the provider supports them), plus
+persistence/recovery
 tests (e.g. Redis RDB/AOF reload; pgvector index rebuild; Qdrant snapshot restore).
 
 ### H.3 Isolated Docker Compose test environments
