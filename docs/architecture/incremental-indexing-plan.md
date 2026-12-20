@@ -3,7 +3,7 @@
 **Status:** Design / planning only. No implementation, migration, indexing, reconciliation,
 or database mutation is performed by this document.
 
-**Revision:** 4.2 (supersedes Revision 4.1). This is the single canonical plan; it is revised in
+**Revision:** 4.3 (supersedes Revision 4.2). This is the single canonical plan; it is revised in
 place rather than replaced by a competing document.
 
 | Revision | Date | Summary |
@@ -14,6 +14,7 @@ place rather than replaced by a competing document.
 | 4 | 2026-12-20 | **Qdrant snapshot identity fix:** verified the live payload carries **no `run_id`/`snapshot_id`** (§7.2), so payload filters are scope-level, not run-level. Replaced Revision 3's payload-based isolation claim with **PG-authoritative ownership resolution** before any deletion (§7.3–§7.6): a point is deleted only when it has no PG row and its payload scope matches the reconciled scope. Added historical-point deletion rules (§7.6), alternatives A/B/C with recommendation C (conservative reconciliation now; optional `run_id` payload as a gated forward enhancement, never a membership rule), the Stage 3 shared-chunk compatibility analysis (§7.12: chunk identity vs producing-run provenance vs snapshot membership vs active selection), owner decisions OD-8/OD-9, and acceptance tests 9–12. No PG schema change required. |
 | 4.1 | 2026-12-20 | **Contract clarification:** Stage 0 activation requires a **read-only candidate verification pass** (§3.10) — verify expected point identity and payload scope, identify unexpected points within the candidate's payload scope, resolve unexpected ids against PG, preserve every PG-backed point (including historical same-scope points), never delete in Stage 0, and reject activation while verification is incomplete or inconsistencies remain unresolved. Stage 1 remains the durable verify-and-repair workflow. The §7.6 three-condition deletion rule is unchanged; no owner-decision status changed. |
 | 4.2 | 2026-12-20 | **Owner decisions recorded:** **OD-8 APPROVED** — PostgreSQL is authoritative for chunk ownership and snapshot membership; a Qdrant point is never deleted merely because it is absent from the active or candidate snapshot being reconciled; PG-backed points (historical and shared) are preserved; the §7.6 three-condition deletion rule remains binding. **OD-9 DEFERRED** — no optional `run_id` payload field at this stage; payload identity is not a snapshot-membership mechanism; reconsider only on a demonstrated filtering, operational, or performance requirement, and any future enhancement must remain compatible with shared chunks and PG-authoritative membership. No technical contract changes; OD-1–OD-7 remain pending. |
+| 4.3 | 2026-12-20 | **Final owner decisions recorded:** **OD-1–OD-8 APPROVED** (owner, 2026-12-20) and **OD-9 DEFERRED** (unchanged from rev 4.2). Binding interpretations clarified without changing technical contracts: OD-1 — activation requires a completed Stage 1 candidate reconciliation and all verification requirements; the original run status is never rewritten. OD-2 — the Online Chess audit is verification-only (no re-indexing, no record mutation, no status rewrite, no Stage 1 assumptions); adoption is conditional on satisfying the documented contract. No additional owner authorization is inferred; OD-9's deferred enhancement is not required. |
 
 ---
 
@@ -960,22 +961,22 @@ incremental.
 
 ## 11. Owner decisions and unresolved technical questions
 
-### 11.1 Owner decisions
+### 11.1 Owner decisions (final — all nine decided)
 
-OD-8 and OD-9 were decided by the project owner on 2026-12-20 and are recorded below with the
-owner's rationale. The remaining decisions (OD-1–OD-7) are **proposed, pending approval** and
-must be confirmed by the owner before the corresponding work proceeds. No other proposal is
-inferred as approved.
+All nine owner decisions were made by the project owner on 2026-12-20 and are recorded below as
+final: **OD-1 through OD-8 are APPROVED; OD-9 is DEFERRED.** The recorded interpretations are
+binding. No decision other than these nine is approved, and no additional owner authorization is
+inferred from this register.
 
 | ID | Decision | Status | Affects |
 | --- | --- | --- | --- |
-| **OD-1** | A failed-sync run may be explicitly activated **only after** complete verification (§3.4) and a successful Stage 1 candidate reconciliation (§7.4). | **Proposed — pending approval** | §3.7, Stage 0/1 activation gating |
-| **OD-2** | Audit and potentially adopt the existing Online Chess run `01a28f2c-…` rather than re-indexing it; the audit is verification-only under Stage 0 and must not assume Stage 1 infra. | **Proposed — pending approval** | §9 |
-| **OD-3** | Preserve historical chunk data; exclude superseded snapshots from ordinary search; do not treat non-active points as disposable. | **Proposed — pending approval** | §3.8, §6, §7.5–§7.6 |
-| **OD-4** | Defer detached-HEAD indexing support; reject it initially. | **Proposed — pending approval** | §4.5, Stage 4 |
-| **OD-5** | Same-commit indexing is a no-op by default; explicit force is available. | **Proposed — pending approval** | §4.5, Stage 4 |
-| **OD-6** | Historical search is deferred; ordinary search uses only the active snapshot. | **Proposed — pending approval** | §6 |
-| **OD-7** | Approve the Stage 0 migration only after its corrected schema contract is documented; later migrations require separate review and approval. | **Proposed — pending approval** | §5, all stages |
+| **OD-1** | A failed-sync run may be explicitly activated **only after** complete verification (§3.4) and a successful Stage 1 candidate reconciliation (§7.4). The original execution status remains unchanged; reconciliation must not rewrite historical run status (§3.7). | **APPROVED — owner, 2026-12-20** | §3.7, Stage 0/1 activation gating |
+| **OD-2** | Authorize an audit of the existing Online Chess run `01a28f2c-…` for possible adoption rather than re-indexing it. The audit is verification-only under Stage 0: no re-indexing, no record mutation, no run-status rewrite, and no Stage 1 assumptions. Adoption is conditional on satisfying the documented contract (§9). | **APPROVED — owner, 2026-12-20** | §9 |
+| **OD-3** | Preserve historical chunk data; superseded snapshots are excluded from ordinary search, not destructively erased; do not treat non-active points as disposable. | **APPROVED — owner, 2026-12-20** | §3.8, §6, §7.5–§7.6 |
+| **OD-4** | Defer detached-HEAD indexing support; reject it initially. Initial indexing requires a supported branch context. | **APPROVED — owner, 2026-12-20** | §4.5, Stage 4 |
+| **OD-5** | Re-indexing the same commit is a no-op by default; a deliberate, explicit force operation is required to create another run. | **APPROVED — owner, 2026-12-20** | §4.5, Stage 4 |
+| **OD-6** | Ordinary code search uses only the active snapshot; historical search is deferred. | **APPROVED — owner, 2026-12-20** | §6 |
+| **OD-7** | The Stage 0 migration requires its own review and explicit owner approval before execution; future migrations also require separate review and approval. | **APPROVED — owner, 2026-12-20** | §5, all stages |
 | **OD-8** | PostgreSQL is authoritative for chunk ownership and snapshot membership. A Qdrant point must never be deleted merely because it is absent from the active or candidate snapshot being reconciled. Preserve PostgreSQL-backed points, including historical points and chunks shared across snapshots. The three-condition deletion rule in §7.6 remains binding, neither weakened nor broadened; payload filters provide scope-level, not run-level, isolation (§7.2). **Owner rationale:** PG is the sole ownership authority; absence from a reconciled snapshot is not evidence of orphanhood. | **APPROVED — owner, 2026-12-20** | §7, Stage 1 |
 | **OD-9** | Do not add optional `run_id` (producing-run provenance) payload data to Qdrant at this stage; no backfill of existing points; the field is never a membership rule where later adopted (§7.3, §7.12). **Owner rationale:** the current payload identity is not a snapshot-membership mechanism; reconsider a payload enhancement only if a demonstrated filtering, operational, or performance requirement justifies it, and any future enhancement must remain compatible with shared chunks and PostgreSQL-authoritative membership. | **DEFERRED — owner, 2026-12-20** | §7.3, §7.12 |
 
@@ -1008,7 +1009,7 @@ inferred as approved.
 
 Documentation changes made by this task:
 
-- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this plan, Revision 4.2).
+- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this plan, Revision 4.3).
 - **Updated (if title/description changed):** `docs/architecture/README.md` contents table.
 
 No application source, tests, dependencies, migrations, database records, Qdrant collections,
