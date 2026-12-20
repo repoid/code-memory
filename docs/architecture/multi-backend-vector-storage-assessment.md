@@ -43,6 +43,16 @@ A subsequent 2026-12-20 pass applied MB-REV-01 (migration verification criteria,
 step 5), MB-REV-02 (partial update as an optional capability, §C.1/C.2 and §H.1/H.2), and
 MB-REV-03 (Redis version consistency between §D.6 and the §D.7 matrix).
 
+**Commit/push authorization history:** the original assessment authorization above did not
+authorize Git commit or Git push of this artifact, and that restriction stands as issued.
+A subsequent, separate owner authorization (2026-12-20) explicitly permitted the
+documentation-only MB-REV-01 through MB-REV-03 correction pass to be committed and pushed
+(commit `ddc8672`, pushed to `origin/main`). That permission covered documentation
+corrections only: it did not approve provider selection, architecture implementation,
+migrations, infrastructure changes, database changes, or any other work, and every other
+restriction of the original authorization remains in force. This clarification is itself
+documentation-only and is not committed or pushed without separate owner approval.
+
 ---
 
 ## A. Actual current-state assessment [repo fact]
