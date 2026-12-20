@@ -3,7 +3,7 @@
 **Status:** Design / planning only. No implementation, migration, indexing, reconciliation,
 or database mutation is performed by this document.
 
-**Revision:** 4.1 (supersedes Revision 4). This is the single canonical plan; it is revised in
+**Revision:** 4.2 (supersedes Revision 4.1). This is the single canonical plan; it is revised in
 place rather than replaced by a competing document.
 
 | Revision | Date | Summary |
@@ -13,6 +13,7 @@ place rather than replaced by a competing document.
 | 3 | 2026-12-20 | **Critical reconciliation fix:** split reconciliation into two explicit scopes — candidate-snapshot reconciliation (Scope A) and active-snapshot reconciliation (Scope B) — so a failed-sync candidate can be repaired before activation without contradicting the activation contract. Corrected Stage 0 vs Stage 1 capability boundary (Stage 0 = sync-only activation, no durable reconciliation; Stage 1 = durable sync state + candidate/active reconciliation + failed-sync activation). Clarified `head_commit_sha` (observed head) vs `active_run_id` (served snapshot). Verified the Stage 0 composite FK against the real `0001_baseline` schema and the prefix-of-unique-index rule. Scoped orphan handling so historical and cross-repo/branch points are preserved. Added the eight acceptance tests and the Stage 0/1 capability separation. |
 | 4 | 2026-12-20 | **Qdrant snapshot identity fix:** verified the live payload carries **no `run_id`/`snapshot_id`** (§7.2), so payload filters are scope-level, not run-level. Replaced Revision 3's payload-based isolation claim with **PG-authoritative ownership resolution** before any deletion (§7.3–§7.6): a point is deleted only when it has no PG row and its payload scope matches the reconciled scope. Added historical-point deletion rules (§7.6), alternatives A/B/C with recommendation C (conservative reconciliation now; optional `run_id` payload as a gated forward enhancement, never a membership rule), the Stage 3 shared-chunk compatibility analysis (§7.12: chunk identity vs producing-run provenance vs snapshot membership vs active selection), owner decisions OD-8/OD-9, and acceptance tests 9–12. No PG schema change required. |
 | 4.1 | 2026-12-20 | **Contract clarification:** Stage 0 activation requires a **read-only candidate verification pass** (§3.10) — verify expected point identity and payload scope, identify unexpected points within the candidate's payload scope, resolve unexpected ids against PG, preserve every PG-backed point (including historical same-scope points), never delete in Stage 0, and reject activation while verification is incomplete or inconsistencies remain unresolved. Stage 1 remains the durable verify-and-repair workflow. The §7.6 three-condition deletion rule is unchanged; no owner-decision status changed. |
+| 4.2 | 2026-12-20 | **Owner decisions recorded:** **OD-8 APPROVED** — PostgreSQL is authoritative for chunk ownership and snapshot membership; a Qdrant point is never deleted merely because it is absent from the active or candidate snapshot being reconciled; PG-backed points (historical and shared) are preserved; the §7.6 three-condition deletion rule remains binding. **OD-9 DEFERRED** — no optional `run_id` payload field at this stage; payload identity is not a snapshot-membership mechanism; reconsider only on a demonstrated filtering, operational, or performance requirement, and any future enhancement must remain compatible with shared chunks and PG-authoritative membership. No technical contract changes; OD-1–OD-7 remain pending. |
 
 ---
 
@@ -590,6 +591,11 @@ prohibit destructive deletion whenever ownership is ambiguous.
 **Recommendation:** Alternative C. B is the binding contract; A is an optional optimization that
 must not be mistaken for a membership model.
 
+**Owner status (2026-12-20):** OD-8 **APPROVED** — PG is authoritative for chunk ownership and
+snapshot membership, and the §7.6 three-condition deletion rule remains binding. OD-9
+**DEFERRED** — no `run_id` payload field at this stage; the current payload identity is not a
+snapshot-membership mechanism (§11.1).
+
 ### 7.4 Scope A — Candidate-snapshot reconciliation (contract)
 
 Reconciles a **candidate** run/snapshot that is not yet active. It is the prerequisite for
@@ -954,12 +960,14 @@ incremental.
 
 ## 11. Owner decisions and unresolved technical questions
 
-### 11.1 Owner decisions (proposed — pending final approval)
+### 11.1 Owner decisions
 
-These are **proposed owner decisions, not approvals**. They must be confirmed by the owner
-before the corresponding work proceeds.
+OD-8 and OD-9 were decided by the project owner on 2026-12-20 and are recorded below with the
+owner's rationale. The remaining decisions (OD-1–OD-7) are **proposed, pending approval** and
+must be confirmed by the owner before the corresponding work proceeds. No other proposal is
+inferred as approved.
 
-| ID | Proposed decision | Status | Affects |
+| ID | Decision | Status | Affects |
 | --- | --- | --- | --- |
 | **OD-1** | A failed-sync run may be explicitly activated **only after** complete verification (§3.4) and a successful Stage 1 candidate reconciliation (§7.4). | **Proposed — pending approval** | §3.7, Stage 0/1 activation gating |
 | **OD-2** | Audit and potentially adopt the existing Online Chess run `01a28f2c-…` rather than re-indexing it; the audit is verification-only under Stage 0 and must not assume Stage 1 infra. | **Proposed — pending approval** | §9 |
@@ -968,8 +976,8 @@ before the corresponding work proceeds.
 | **OD-5** | Same-commit indexing is a no-op by default; explicit force is available. | **Proposed — pending approval** | §4.5, Stage 4 |
 | **OD-6** | Historical search is deferred; ordinary search uses only the active snapshot. | **Proposed — pending approval** | §6 |
 | **OD-7** | Approve the Stage 0 migration only after its corrected schema contract is documented; later migrations require separate review and approval. | **Proposed — pending approval** | §5, all stages |
-| **OD-8** | Reconciliation deletes a Qdrant point only when it has no PG row and its payload scope matches the reconciled scope (§7.6); PG is the sole ownership authority, and payload filters provide scope-level, not run-level, isolation. | **Proposed — pending approval** | §7, Stage 1 |
-| **OD-9** | Optionally add `run_id` (producing-run provenance) to the Qdrant payload going forward; backfill of existing points is optional; the field is never a membership rule (§7.3, §7.12). | **Proposed — pending approval** | §7.3, §7.12 |
+| **OD-8** | PostgreSQL is authoritative for chunk ownership and snapshot membership. A Qdrant point must never be deleted merely because it is absent from the active or candidate snapshot being reconciled. Preserve PostgreSQL-backed points, including historical points and chunks shared across snapshots. The three-condition deletion rule in §7.6 remains binding, neither weakened nor broadened; payload filters provide scope-level, not run-level, isolation (§7.2). **Owner rationale:** PG is the sole ownership authority; absence from a reconciled snapshot is not evidence of orphanhood. | **APPROVED — owner, 2026-12-20** | §7, Stage 1 |
+| **OD-9** | Do not add optional `run_id` (producing-run provenance) payload data to Qdrant at this stage; no backfill of existing points; the field is never a membership rule where later adopted (§7.3, §7.12). **Owner rationale:** the current payload identity is not a snapshot-membership mechanism; reconsider a payload enhancement only if a demonstrated filtering, operational, or performance requirement justifies it, and any future enhancement must remain compatible with shared chunks and PostgreSQL-authoritative membership. | **DEFERRED — owner, 2026-12-20** | §7.3, §7.12 |
 
 ### 11.2 Remaining owner decisions still open
 
@@ -979,8 +987,8 @@ before the corresponding work proceeds.
   `active_snapshot_id` (recommend keeping `active_run_id`, §5.3).
 - Whether mirror-deletion of dropped Qdrant points is performed eagerly or left to
   reconciliation cleanup (§4.2, OD-3).
-- Whether to backfill existing Qdrant points with the optional `run_id` field (OD-9), or leave
-  them without it and rely on PG resolution (§7.3).
+- Backfill of existing Qdrant points with the optional `run_id` field: **resolved by OD-9
+  (DEFERRED)** — no `run_id` field is added at this stage; points rely on PG resolution (§7.3).
 
 ### 11.3 Unresolved technical questions (verify before implementation)
 
@@ -990,8 +998,9 @@ before the corresponding work proceeds.
 - Deletion ordering under the circular branch↔run FK with `RESTRICT` policies (§5.2).
 - Concrete batch-sizing and per-record-fallback policy for the embedding provider (Stage 2).
 - Qdrant over-fetch factor needed to avoid limit exhaustion under PG-side snapshot filtering (§6).
-- If OD-9 is adopted, whether a Qdrant payload index on `run_id` is required for filter
-  performance, and how points without the field are treated in filtered queries (§7.3).
+- If OD-9 is reconsidered in the future (currently DEFERRED), whether a Qdrant payload index on
+  `run_id` is required for filter performance, and how points without the field are treated in
+  filtered queries (§7.3).
 
 ---
 
@@ -999,7 +1008,7 @@ before the corresponding work proceeds.
 
 Documentation changes made by this task:
 
-- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this Revision 4 plan).
+- **Updated:** `docs/architecture/incremental-indexing-plan.md` (this plan, Revision 4.2).
 - **Updated (if title/description changed):** `docs/architecture/README.md` contents table.
 
 No application source, tests, dependencies, migrations, database records, Qdrant collections,
