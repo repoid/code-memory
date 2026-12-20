@@ -3,7 +3,7 @@
 **Status:** Design / planning only. No implementation, migration, indexing, reconciliation,
 or database mutation is performed by this document.
 
-**Revision:** 4 (supersedes Revision 3). This is the single canonical plan; it is revised in
+**Revision:** 4.1 (supersedes Revision 4). This is the single canonical plan; it is revised in
 place rather than replaced by a competing document.
 
 | Revision | Date | Summary |
@@ -12,6 +12,7 @@ place rather than replaced by a competing document.
 | 2 | 2026-12-20 | Corrected stage dependency (membership before incremental); explicit activation-eligibility contract; database-enforced branch-consistency composite FK; Online Chess adoption procedure; owner decisions OD-1…OD-7 recorded as **proposed, pending approval**. |
 | 3 | 2026-12-20 | **Critical reconciliation fix:** split reconciliation into two explicit scopes — candidate-snapshot reconciliation (Scope A) and active-snapshot reconciliation (Scope B) — so a failed-sync candidate can be repaired before activation without contradicting the activation contract. Corrected Stage 0 vs Stage 1 capability boundary (Stage 0 = sync-only activation, no durable reconciliation; Stage 1 = durable sync state + candidate/active reconciliation + failed-sync activation). Clarified `head_commit_sha` (observed head) vs `active_run_id` (served snapshot). Verified the Stage 0 composite FK against the real `0001_baseline` schema and the prefix-of-unique-index rule. Scoped orphan handling so historical and cross-repo/branch points are preserved. Added the eight acceptance tests and the Stage 0/1 capability separation. |
 | 4 | 2026-12-20 | **Qdrant snapshot identity fix:** verified the live payload carries **no `run_id`/`snapshot_id`** (§7.2), so payload filters are scope-level, not run-level. Replaced Revision 3's payload-based isolation claim with **PG-authoritative ownership resolution** before any deletion (§7.3–§7.6): a point is deleted only when it has no PG row and its payload scope matches the reconciled scope. Added historical-point deletion rules (§7.6), alternatives A/B/C with recommendation C (conservative reconciliation now; optional `run_id` payload as a gated forward enhancement, never a membership rule), the Stage 3 shared-chunk compatibility analysis (§7.12: chunk identity vs producing-run provenance vs snapshot membership vs active selection), owner decisions OD-8/OD-9, and acceptance tests 9–12. No PG schema change required. |
+| 4.1 | 2026-12-20 | **Contract clarification:** Stage 0 activation requires a **read-only candidate verification pass** (§3.10) — verify expected point identity and payload scope, identify unexpected points within the candidate's payload scope, resolve unexpected ids against PG, preserve every PG-backed point (including historical same-scope points), never delete in Stage 0, and reject activation while verification is incomplete or inconsistencies remain unresolved. Stage 1 remains the durable verify-and-repair workflow. The §7.6 three-condition deletion rule is unchanged; no owner-decision status changed. |
 
 ---
 
@@ -173,8 +174,9 @@ A candidate run may be activated for its branch **only when all** of the followi
    any discovered file.
 5. **All expected Qdrant vectors verified**, per the stage-capability rules in §8:
    - **Stage 0:** successful synchronization only (zero outstanding sync failures) **plus**
-     verified point identity and scope. No reconciliation is available in Stage 0, so a
-     failed-sync run is **not** activatable here.
+     verified point identity and scope, established by the **read-only verification pass** of
+     §3.10. No reconciliation is available in Stage 0, so a failed-sync run is **not**
+     activatable here.
    - **Stage 1:** successful synchronization **or** a completed **candidate-snapshot
      reconciliation** (Scope A, §7) that verified parity, identity, and scope for the
      candidate.
@@ -231,6 +233,44 @@ A terminal run cannot transition (`indexing/runs.py` `_ALLOWED_TRANSITIONS`, L30
 means **creating a new run** that supersedes the failed one upon activation. Until the new run
 activates, the previous active snapshot (or none) keeps serving. The failed run's chunks are
 never mutated into `succeeded`.
+
+### 3.10 Stage 0 read-only candidate verification (not reconciliation)
+
+Stage 0 has **no durable reconciliation, no failed-sync recovery, and no destructive Qdrant
+cleanup**. Activation eligibility (§3.4–§3.5) still requires the identity, payload-scope, and
+unexpected-point checks. Stage 0 therefore performs a **read-only verification pass** before
+activation:
+
+1. **Verify expected points:** every expected candidate chunk has a Qdrant point with the
+   correct point id (the chunk's UUIDv7) and payload scope (`project_id`, `repository_id`,
+   `branch_id`, `commit_sha`).
+2. **Identify unexpected points** within the candidate's payload scope — point ids absent from
+   the candidate's expected set.
+3. **Resolve unexpected ids against PostgreSQL** (one batched lookup by chunk id, per the
+   resolution step of §7.4/§7.5).
+4. **Preserve every point backed by a PG `code_chunks` row**, including historical points from
+   another run over the same repository, branch, and commit (§7.6 rule 2).
+5. **Points with no PG row** are unexpected: Stage 0 **reports** them and does **not delete**
+   them. They are unresolved inconsistencies that block activation under rule 6 unless handled
+   explicitly (e.g., by a later Stage 1 reconciliation or an explicit operator decision).
+6. **Reject activation** when verification is incomplete or unresolved inconsistencies remain
+   (missing points, mismatched payloads, or unresolved unexpected points).
+7. **No side effects:** Stage 0 does not persist a reconciliation operation, does not repair
+   vectors, does not delete points, and does not enable failed-sync recovery.
+
+The distinction is binding:
+
+| | Stage 0 verification | Stage 1 reconciliation |
+| --- | --- | --- |
+| Nature | Read-only evidence gathering | Durable verify-and-repair workflow |
+| Purpose | Gates activation | Repairs drift |
+| Backfill | No — missing points block activation | Yes — safe backfill (§7.4–§7.5) |
+| Deletion | Never | Only under the §7.6 three-condition rule (unchanged) |
+| Failed-sync recovery | No | Yes — explicit activation after Scope A (§3.7) |
+| Persisted record | None | Reconciliation record/summary independent of run status (§7.7) |
+
+The §7.6 three-condition deletion rule remains binding for Stage 1 and is neither weakened nor
+broadened by this clarification.
 
 ---
 
@@ -736,9 +776,10 @@ practical for a development tool; no production-grade distributed infrastructure
   a complete chunk set (full re-index), so run-scoped retrieval is correct.
 - **Activation rule (critical):** activation is allowed **only** for a fully completed,
   non-truncated run with **successful vector sync** (zero outstanding sync failures) **plus**
-  verified point identity and scope (§3.4, §3.5). **No durable reconciliation and no
-  failed-sync recovery in Stage 0.** A failed-sync run is **not** activatable in Stage 0; it
-  stays `failed` and a future successful run supersedes it upon activation.
+  verified point identity and scope (§3.4, §3.5), established by the **read-only verification
+  pass** of §3.10. **No durable reconciliation, no failed-sync recovery, and no destructive
+  Qdrant cleanup in Stage 0.** A failed-sync run is **not** activatable in Stage 0; it stays
+  `failed` and a future successful run supersedes it upon activation.
 - **Preserve previous active snapshot** when eligibility is not established: the pointer keeps
   referencing the previous active run (or `NULL`), and search keeps serving it.
 - **Activation is PG-only and transactional** (set `active_run_id`); an interrupted activation
