@@ -42,11 +42,17 @@ the owner-decisions document, never silently resolved.
 
 ## 2. Verified current architecture (baseline)
 
-Facts below were verified against the repository on 2026-12-21 (git `main` @ `bbd3396`, clean tree;
+Facts below were verified against the repository on 2026-12-21 (git `main` @ `cbd9dc0`, clean tree;
 the earlier baseline `1ddb116` cited here was superseded by `db1cd64` and `bbd3396`, both of which
 are documentation-only commits that add no runtime behaviour). The vector-backend abstraction was
 subsequently introduced in `7df73fc` and hardened in `d8ea78e`, both of which add runtime behaviour;
-see vector-backend-compatibility-and-tuning.md §8.
+see vector-backend-compatibility-and-tuning.md §8. The Rust Core was subsequently built up through
+Stage C in `93c9261` (Stage B), `23cfdec` (Stage C foundation), `1602a42` (Stage C implementation),
+and `cbd9dc0` (Stage C documentation); see rust-core-stage-c-notes.md.
+
+The canonical consolidated statement of the approved service, transport, reactive, and UI
+architecture is
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md).
 
 ### 2.1 Services
 
@@ -64,6 +70,13 @@ see vector-backend-compatibility-and-tuning.md §8.
 | Agent-memory and documentation pipelines | Implemented at service layer, **not exposed via MCP** | `memory/service.py`, `documentation/*` |
 | Unsloth embedding provider (OpenAI-compatible, 1024 dims) | Implemented | `embeddings/unsloth.py`, `config/settings.py` |
 | Docker Compose stack (code-memory, postgres:19-alpine, redis:8-alpine, qdrant:latest, unsloth GPU) | Implemented | `compose.yaml` |
+| Rust Core domain services (registry, runs, chunks, sync, indexing, search, reconcile) | Implemented — Stage C | `services/code-memory-rs/src/` |
+| Rust Core HTTP/JSON surface (Axum, 8 route registrations / 10 method endpoints, health/live+ready) | Implemented — HTTP only | `services/code-memory-rs/src/api.rs`, `src/main.rs` |
+| Rust Core gRPC surface (Tonic/Protobuf) | **Not implemented** — no `tonic`/`prost` dependency | `services/code-memory-rs/Cargo.toml` |
+| Rust Core shared application layer | **Not implemented** — handlers construct domain services directly | `services/code-memory-rs/src/api.rs` |
+| Rust Core durable async jobs and event streaming | **Not implemented** — indexing awaits inline | `services/code-memory-rs/src/api.rs:243-269` |
+| Rust Core reconciliation (non-destructive, backfill only) | Implemented — no deletes | `services/code-memory-rs/src/reconcile.rs` |
+| Dashboard (Dioxus UI + Rust BFF) | **Not implemented** — `services/dashboard` absent | §5.2, PD-29 |
 
 ### 2.2 MCP tool surface (10 tools)
 
@@ -87,7 +100,10 @@ Plus custom routes `/health/live` and `/health/ready`. Transport: Streamable HTT
 4. **`EmbeddingProvider` is provider-agnostic but the settings pin one provider**
    (`EMBEDDING_BASE_URL`, `EMBEDDING_MODEL=unsloth/Qwen3-Embedding-0.6B`,
    `REQUIRED_EMBEDDING_DIMENSIONS=1024`).
-5. **No `services/dashboard` and no `services/code-memory-rs` exist.** Both are new.
+5. **`services/code-memory-rs` exists** (Stage C implemented) and serves HTTP/JSON over Axum.
+   **`services/dashboard` does not exist** and remains new. The Rust Core has no gRPC surface, no
+   shared application layer, and synchronous indexing inside the HTTP request. See §5.1 and
+   [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md).
 6. **Incremental-indexing Stages 0–4 are design-only.** No `active_run_id` column, no Stage 0
    migration executed.
 7. **Redis is used only as a cache/queue in the current stack**; no Sentinel topology exists in
@@ -125,7 +141,8 @@ graph TB
     end
 
     subgraph Dashboard["services/dashboard (NEW)"]
-        DASH[Dashboard UI + BFF]
+        DASHUI[Dioxus UI - PD-29]
+        DASHBFF[Rust BFF - framework-independent]
     end
 
     subgraph CorePython["services/code-memory (EXISTING Python Core)"]
@@ -135,8 +152,11 @@ graph TB
         MEM[Memory / Documentation services]
     end
 
-    subgraph CoreRust["services/code-memory-rs (NEW Rust Core)"]
-        RIPC[Rust indexing + retrieval worker]
+    subgraph CoreRust["services/code-memory-rs (Rust Core)"]
+        RREST[REST/JSON - Axum - implemented]
+        RPC[gRPC/Protobuf - Tonic - PD-26]
+        APP[Shared application layer - PD-27]
+        RSVC[Domain services - Stage C]
         RPROV[Provider adapters]
     end
 
@@ -154,10 +174,14 @@ graph TB
 
     IDE --> GW
     WEB --> GW
-    GW --> DASH
+    GW --> DASHUI
     GW --> MCP
-    DASH -->|read APIs| MCP
-    DASH -->|orchestration| RIPC
+    DASHUI --> DASHBFF
+    DASHBFF -->|REST JSON| RREST
+    DASHBFF -->|gRPC Protobuf| RPC
+    RREST --> APP
+    RPC --> APP
+    APP --> RSVC
     MCP --> IDX
     MCP --> RET
     MCP --> MEM
@@ -167,14 +191,15 @@ graph TB
     RET --> PG
     MEM --> PG
     MEM --> QDRANT
-    RIPC --> PG
-    RIPC --> QDRANT
-    RIPC --> ALT
-    RIPC --> RPROV
+    RSVC --> PG
+    RSVC --> QDRANT
+    RSVC --> ALT
+    RSVC --> RPROV
     RPROV --> UNSLOTH
     RPROV --> VOYAGE
     MCP --> REDIS
-    RIPC --> REDIS
+    RSVC -.check-only.-> REDIS
+    APP -.SSE / gRPC stream.-> DASHBFF
 ```
 
 **Boundary rules:**
@@ -182,6 +207,10 @@ graph TB
 - The Dashboard never writes PostgreSQL directly; it goes through the Core(s).
 - The Rust Core never owns schema; migrations stay in the Python Alembic baseline (ADR-006).
 - Both Cores share the same PostgreSQL and the same primary vector collection set (ADR-002).
+- REST and gRPC are two interfaces to one application layer (PD-27); no transport type reaches the
+  domain services, and neither transport duplicates business logic.
+- Durable job state lives in PostgreSQL, not in an in-memory channel or Redis notification (PD-28).
+- The Rust Core's Redis access remains check-only (TCP reachability probe); it never reads or writes Redis.
 - Embedding providers are pluggable behind `EmbeddingProvider`; the active provider is a
   deployment-time choice, not a per-request choice (preserves ADR-001).
 
@@ -213,9 +242,25 @@ runs alongside it (multi-Core orchestration, §5.10).
 - Change the three-collection contract (ADR-002) unless the owner approves MBR decisions.
 - Decide embedding model per request (ADR-001).
 
-**Interface.** Rust Core exposes a gRPC/HTTP worker API consumed by the Python Core and the
-Dashboard BFF. The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP
-clients.
+**Interface (PD-26, approved).** The Rust Core exposes **two first-class interfaces** over one
+application contract:
+
+- **REST/JSON over Axum** — implemented. Handlers in `src/api.rs`, 8 route registrations covering 10
+  method endpoints, `/health/live` and
+  `/health/ready`. JSON payloads, structured error responses, HTTP status mapping documented in
+  [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §7.3.
+- **gRPC/Protobuf over Tonic** — approved, **not implemented**. No `tonic`, `prost`, `futures`, or
+  `tokio-stream` dependency today; Axum is built with `http1` only, so gRPC requires HTTP/2 and
+  cannot be served by the current Axum configuration.
+
+Both interfaces invoke the **same application layer** (PD-27), which sits above the domain services in
+`src/registry.rs`, `src/runs.rs`, `src/chunks.rs`, `src/sync.rs`, `src/indexing.rs`, `src/search.rs`,
+and `src/reconcile.rs`. Today those handlers construct domain services directly; extracting the shared
+application layer is a **future refactor**, not current fact.
+
+The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP clients. Parity is
+behavioural (PD-14), enforced through shared conformance fixtures, not transport-level equivalence.
+`stack_info` and `embedding_diagnostic` have no Rust equivalent.
 
 **Open decision:** whether the Rust Core is introduced at all, and if so whether it is
 performance-only or eventually supersedes the Python indexing path. See owner-decisions PD-1.
@@ -225,9 +270,25 @@ performance-only or eventually supersedes the Python indexing path. See owner-de
 **Purpose.** A user-facing web surface for projects, repositories, indexing runs, search, memory,
 and documentation — plus operational visibility (health, schema state, reconciliation status).
 
-**Proposed stack.** Independent service directory; server-rendered or SPA frontend + a
-backend-for-frontend (BFF) that calls the existing MCP tools and, later, the Rust Core worker API.
-No direct PostgreSQL access from the frontend.
+**Approved stack (PD-29).** Independent service directory with:
+
+- **Dioxus (Rust) strictly for the UI**, with Dioxus **Fullstack** approved for the web deployment.
+  No Leptos, React, or Vue in the Dashboard. Dioxus server functions may serve UI-specific
+  interactions but must not be the sole interface to Dashboard capabilities.
+- **A framework-independent Rust backend (BFF)** whose application layer and public API stay
+  decoupled from Dioxus. It consumes Core capabilities over **REST/JSON and gRPC/Protobuf** (PD-26),
+  not through Dioxus server functions alone.
+- **No direct PostgreSQL access from the frontend.**
+
+Dashboard backend requirements: framework-independent application layer; REST/JSON interface;
+gRPC/Protobuf interface; Dioxus Fullstack UI integration; Core connection registry; health-check
+scheduler; configuration validation and persistence; authentication boundary; bounded asynchronous
+operations.
+
+Versions are **verified, not pinned**: confirm the latest stable releases from official Dioxus release
+information and crates.io before implementation, prefer the latest stable framework release, and avoid
+alpha/beta/RC as the production baseline without explicit owner approval. Verified at 2026-12-21:
+`dioxus` max stable 0.7.10, `dioxus-cli` max stable 0.7.12 (0.8.x is alpha-only).
 
 **Relationship to the existing service.** The Dashboard is a *control plane*, not a proxy and not
 a fork. It is a genuinely independent service that:
@@ -260,6 +321,11 @@ Dashboard cannot ship user accounts without resolving OQ-1. See owner-decisions 
 
 **Open decision:** Dashboard authentication model and whether the Dashboard is user-facing
 (team-facing) or operator-facing (admin). See owner-decisions PD-3, PD-4.
+
+**Open question (PD-26 prerequisite):** Dashboard authentication does **not** automatically
+authenticate Dashboard→Core calls. The Core service-to-service trust boundary is unresolved — whether
+initial service authentication uses scoped API keys, service tokens, mTLS, or another mechanism. See
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §9.3.
 
 ### 5.3 Semantic chunking
 
@@ -638,10 +704,32 @@ Each backend implements the provider-independent reconciliation contract (Scope 
 semantics), payload scope fields (uuid-qdrant-contract.md §2), and UUIDv7 point ids (ADR-003).
 The Rust Core's `VectorBackend` trait mirrors this.
 
-### 7.4 Rust Core worker API
+### 7.4 Rust Core worker API (PD-26, PD-27)
 
-gRPC/HTTP job API: `index_job`, `retrieval_job`, `reconcile_job`. Idempotent, PG-authoritative,
-no schema ownership.
+The Rust Core exposes **one application contract projected onto two transports**:
+
+- **REST/JSON (Axum)** — implemented. Resource-oriented paths under a versioned prefix, cursor
+  pagination, structured error responses with stable application codes, and HTTP status mapping
+  documented in
+  [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §7.3.
+- **gRPC/Protobuf (Tonic)** — approved, not implemented. Unary and streaming methods with the same
+  application commands, queries, events, and results; gRPC status mapping in §7.4 of that document.
+
+Both transports bind to the **shared application layer** (PD-27): identical validation,
+authorization, cancellation, and error semantics; transport-specific DTOs mapping to shared commands,
+queries, and results; no transport type reaching the domain layer. The wire representations are not
+required to be identical; the application semantics are.
+
+Job operations (`index_job`, `retrieval_job`, `reconcile_job`) remain idempotent and PG-authoritative,
+with no schema ownership. Durable asynchronous jobs and event subscriptions per PD-28 require schema
+additions under ADR-006 and are not yet implemented; indexing is synchronous inside the HTTP request
+today.
+
+### 7.5 Dashboard-to-Core interface
+
+The Dashboard backend consumes Core capabilities through REST/JSON and gRPC/Protobuf clients sharing
+the same domain/application semantics. Dioxus server functions serve UI-specific interactions only and
+are never the sole interface to Dashboard capabilities (PD-29).
 
 ---
 
@@ -653,17 +741,30 @@ owner decisions listed.
 | Phase | Name | Depends on | Owner decisions | Acceptance criteria |
 | --- | --- | --- | --- | --- |
 | **P0** | Identity/auth layer | — | PD-4 (OQ-1) | AuthN binds caller; AuthZ maps identity→projects; existing tools unchanged |
-| **P1** | Dashboard (read-only) | P0 | PD-3, PD-4 | Dashboard shows projects/repos/runs/search read-only; no direct PG |
+| **P1** | Dashboard (read-only) | P0 | PD-3, PD-4, **PD-29** | Dioxus UI over a framework-independent Rust BFF; Dashboard shows projects/repos/runs/search read-only; no direct PG; REST and gRPC available as explicit service interfaces |
 | **P2** | Semantic chunking | — | PD-5 | tree-sitter symbol chunks; determinism preserved; ADR-001 re-embedding event approved |
 | **P3** | Incremental Stage 0 | — | PD-6 (OD-7) | Stage 0 migration executed; read-only; no `active_run_id` yet |
-| **P4** | Rust Core (perf path) | P3 | PD-1, PD-2 | Rust worker executes embed/upsert fan-out; Python Core unchanged in behavior |
+| **P4** | Rust Core (perf path) | P3 | PD-1, PD-2, **PD-26**, **PD-27** | Rust worker executes embed/upsert fan-out; shared application layer above domain services; REST/JSON and gRPC/Protobuf both serve the same capabilities; Python Core unchanged in behavior |
+| **P4a** | Shared application layer extraction | — | **PD-27** | Handlers are thin adapters; domain services accept application types only; behaviour-preserving refactor |
+| **P4b** | REST/JSON/OpenAPI contract hardening | P4a | **PD-26** | OpenAPI published; versioning, pagination, idempotency, and error mapping specified and tested |
+| **P4c** | gRPC/Protobuf surface | P4a | **PD-26** | Tonic server with versioned `.proto` definitions; unary and streaming RPC; HTTP/2 |
+| **P4d** | Cross-transport conformance | P4b, P4c | **PD-26**, **PD-27** | Same fixtures pass through both adapters; equivalent application semantics asserted |
+| **P4e** | Durable async jobs and event persistence | P4a | **PD-28** | Job/lease/cancellation/sequence/event schema under ADR-006; subscription disconnect does not cancel the job |
+| **P4f** | SSE and gRPC streaming with replay | P4e | **PD-28** | Per-job monotonic sequence; `Last-Event-ID` and gRPC resume; at-least-once with `(job_id, sequence)` deduplication; bounded channels |
 | **P5** | Incremental Stage 1 + reconciler §7.6 | P3, P4 | PD-6 | Active-snapshot pointer; §7.6 three-condition rule; skeleton superseded |
 | **P6** | Multiple providers | P2, P4 | PD-7, PD-8 | Voyage AI embedding provider; vector backend per MBR approval |
 | **P7** | Multi-Core orchestration | P4, P5 | PD-2 | Coordinator dispatches jobs; MCP surface unchanged |
 | **P8** | Deployment bundles | P1, P4 | PD-9 | Versioned bundles; additive overlays; `.env` names-only |
 
-**Critical path:** P0 → P1 (Dashboard needs auth). P3 → P4 → P5 (Rust Core needs Stage 0/1).
-P2 (semantic chunking) is independent but triggers ADR-001 re-embedding.
+**Critical path:** P0 → P1 (Dashboard needs auth). P4a → P4b/P4c → P4d → P4e → P4f (transport and
+reactive stages depend on the shared application layer). P3 → P4 → P5 (Rust Core needs Stage 0/1).
+P2 (semantic chunking) is independent but triggers ADR-001 re-embedding. P4b and P4c are independent
+of each other once P4a lands and may proceed in parallel.
+
+**Phase status.** P4 is **partially implemented**: the Rust Core exists with domain services and a
+REST/JSON surface (Stage C). P4a–P4f are **not started**. P1 is **not started** (`services/dashboard`
+absent). Approving PD-26…PD-29 authorizes the architecture only; each phase still requires its own
+implementation authorization.
 
 ---
 

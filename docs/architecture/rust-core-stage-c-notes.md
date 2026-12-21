@@ -117,9 +117,17 @@ Two entries deserve attention because their status is easy to misread:
   state conflict, not malformed input.
 
 **Redis is check-only.** The Rust Core opens a TCP connection to `REDIS_URL` at startup, reports
-reachability, and closes. It never reads or writes Redis. A failed probe is logged as a warning and
-does not fail startup, mirroring `database/redis.py` and `application.py`. Redis remains
-cache/coordination only and is not part of the retrieval or indexing correctness path.
+reachability, and closes. It **does not send a Redis RESP `PING`** and does not parse a reply —
+`check_redis()` (`services/code-memory-rs/src/main.rs:142-153`) performs a `TcpStream::connect` and
+drops the stream, so the probe is a **TCP reachability check**, not a protocol-level ping. A failed
+probe is logged as a warning and does not fail startup, mirroring `database/redis.py` and
+`application.py`. Redis remains cache/coordination only and is not part of the retrieval or
+indexing correctness path.
+
+The module header comment in `main.rs` (lines 9-10) describes Redis as "constructed, pinged, and
+closed"; that wording is inaccurate and should be corrected when source next changes. Runtime
+behaviour is unaffected. See
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §11.1.
 
 ## 5. Reconciliation posture
 
@@ -157,8 +165,29 @@ If a future contract test ever asserts on `error_type`, this row must be revisit
 
 - **Stage 5**: remove raw-client access from the Python application layer
   (`mcp_server._vector_clients()` at `mcp_server.py:194-199`), so the backend is the sole vector
-  owner. Not started.
+  owner. Not started, and **not authorized** by PD-25.
 - **API-contract gap**: resolve `stack_info` and `embedding_diagnostic` (§3).
 - **Dashboard**: `services/dashboard` (Dioxus 0.7.10 with an independent Rust BFF) not started.
 - **Incremental Stage 0**: still deferred under PD-6; the Rust reconciler's destructive path remains
   unimplemented by design.
+
+## 8. Relationship to the consolidated architecture
+
+Stage C is the implemented slice of a larger approved architecture. See
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md),
+which records the approved transports (PD-26), the shared application layer (PD-27), the reactive
+durable event model (PD-28), and the Dashboard framework policy (PD-29).
+
+What Stage C implements versus what is approved but not built:
+
+| Item | Stage C | Approved target |
+| --- | --- | --- |
+| REST/JSON surface | Implemented (Axum) | Implemented |
+| gRPC/Protobuf surface | Not implemented | PD-26 |
+| Shared application layer | Not implemented — handlers construct domain services directly | PD-27 |
+| Synchronous indexing inside the request | Implemented | PD-28 evolves to durable async jobs |
+| Durable event streaming and replay | Not implemented | PD-28 |
+| Dashboard | Not implemented | PD-29 (Dioxus) |
+
+Approving PD-26 … PD-29 authorizes the **architecture** only. Each implementation stage remains
+separately gated.
