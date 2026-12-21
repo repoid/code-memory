@@ -818,6 +818,15 @@ Dioxus framework 0.7.10 (latest stable on crates.io), Dioxus CLI 0.7.12; 0.8.x i
 not the production baseline. This mandates the UI technology only; it does not alter PD-3 (audience)
 or PD-4 (authentication), and PD-14/PD-15 remain Proposed.
 
+**Implementation note (2026-12-21), no decision recorded.** Rust Core Stage C is implemented and
+verified against the live stack; PD-1 and PD-14 were not re-opened by this work. The Rust Core serves
+HTTP, not MCP, so the two surfaces are not interchangeable at the transport level: `stack_info` and
+`embedding_diagnostic` have no Rust equivalent, and PD-14 parity remains behavioural (shared
+conformance fixtures) rather than transport-level. Recorded divergences, the error-to-HTTP mapping,
+the check-only Redis posture, and the non-destructive reconciliation posture are documented in
+[rust-core-stage-c-notes.md](rust-core-stage-c-notes.md). Reconciliation deletes remain deferred to
+Incremental Stage 1 under PD-6, so that deferral is unchanged.
+
 ---
 
 *End of platform-evolution-owner-decisions.md*

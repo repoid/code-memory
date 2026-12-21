@@ -1,0 +1,164 @@
+# Rust Core — Stage C implementation notes
+
+Status: **implemented and verified against the live stack.** This note records what Stage C landed,
+how it was verified, and where the Rust Core deliberately diverges from the Python Core. It does not
+change any decision register; divergences are recorded here and summarised in
+[platform-evolution-owner-decisions.md](platform-evolution-owner-decisions.md).
+
+Scope: `services/code-memory-rs` only. No Python source was modified in this stage.
+
+## 1. What landed
+
+Stage C mirrors the Python domain services in Rust and serves them over HTTP. It is the
+implementation slice of PD-1 Option A and PD-14 Option A: behavioural parity, not language-shaped
+parity.
+
+| Module | Mirrors | Notes |
+| --- | --- | --- |
+| `src/registry.rs` | `services/registry/*` | Project, repository and branch CRUD; `sha_re`, `map_sqlx` exposed `pub(crate)` for reuse. |
+| `src/runs.rs` | `services/indexing/runs.py` | Run lifecycle with an explicit transition table; an active run on the same branch resolves to a structured conflict rather than a duplicate run. |
+| `src/chunks.rs` | `services/indexing/chunks.py` | Chunk persistence with derived provenance; client-side ordinal validation; SHA-256 `content_hash` computed when the caller omits it. |
+| `src/sync.rs` | `services/sync/sync.py` | PostgreSQL-first write path. Embedding and upsert failures are marked retryable, never lost. `sync_records` returns `Result<SyncSummary, AppError>` instead of raising. |
+| `src/indexing.rs` | `services/indexing/indexer.py` | Repository indexer. Commits chunks before their vectors, fails the run on handled errors, reports skipped files without silencing them. Parallelism is bounded by a semaphore over per-batch flushes. |
+| `src/search.rs` | `services/search/*` | Semantic retrieval scoped by project, with optional repository and branch narrowing. PostgreSQL rechecks scope; unconfirmed points are dropped rather than returned. |
+| `src/reconcile.rs` | `services/sync/reconcile.py` | Non-destructive drift scan. See §5. |
+| `src/api.rs` | `services/mcp_server.py` | HTTP transport binding over the services. See §3. |
+| `src/main.rs` | `services/main.py`, `services/application.py` | Startup sequence and server lifecycle. See §4. |
+
+Supporting changes:
+
+- `Cargo.toml` adds the tokio `sync` feature, used by the indexer's batching semaphore.
+- `src/apperror.rs` adds `AppError::indexing_error`.
+- `src/lib.rs` registers the new modules (21 total).
+- `tests/integration_pg.rs` gains reconcile-source, reconcile-classification and branch-resolution
+  coverage, gated on `CODE_MEMORY_TEST_DATABASE_URL`.
+
+## 2. Verification
+
+Static verification, all clean:
+
+- `cargo fmt` — no diff.
+- `cargo clippy --all-targets` — zero warnings, zero errors.
+- `cargo test` — 82 tests pass, 0 failures (lib 48, conformance 18, integration_pg 4,
+  integration_qdrant 7, qualification 5).
+- `sha256sum src/qdrant.rs` is unchanged at
+  `a519cf068e599139ebd97faff2eae8d0b65311d0eebda0069fce63ea6b40004e`, so
+  `QDRANT_ADAPTER_DIGEST` needed no re-patch.
+
+Live verification against the running stack (PostgreSQL via the host forward, Qdrant, the Unsloth
+embedding server), with the binary bound to `127.0.0.1:8001`:
+
+- Startup reached `Rust Core listening`, passing the schema gate against revision `0001_baseline`.
+- `GET /health/live` → `200`.
+- `GET /health/ready` → `ready: true`; PostgreSQL `ok`, Qdrant `ok` with all three collections
+  present, embeddings `ok`.
+- `POST /projects` → project created; `GET /projects` → registry listed.
+- `POST /projects/{id}/repositories` → repository registered with a canonical key derived from the
+  remote URL.
+- `POST /projects/{id}/repositories/{id}/index` → `run_status: succeeded`,
+  `files_discovered: 1`, `files_indexed: 1`, `chunks_persisted: 1`, `vectors_synced: 1`,
+  `failures_total: 0`.
+- `POST /projects/{id}/search` → the indexed chunk returned with correct `file_path`, line range,
+  `commit_sha` and repository provenance.
+
+Smoke data was removed from PostgreSQL afterwards; production collections were not touched.
+
+## 3. HTTP surface and the API-contract gap
+
+The Rust Core exposes HTTP, not MCP. The Python Core exposes the MCP tool surface. The two are not
+interchangeable at the transport level, and this is a known gap rather than an oversight.
+
+| Python MCP tool | Rust HTTP equivalent | Status |
+| --- | --- | --- |
+| `project_create` | `POST /projects` | Mapped |
+| `project_list` | `GET /projects` | Mapped |
+| `project_get` | `GET /projects/{project_id}` | Mapped |
+| `repository_register` | `POST /projects/{project_id}/repositories` | Mapped |
+| `repository_list` | `GET /projects/{project_id}/repositories` | Mapped |
+| `repository_get` | `GET /projects/{project_id}/repositories/{repository_id}` | Mapped |
+| `repository_index` | `POST /projects/{project_id}/repositories/{repository_id}/index` | Mapped |
+| `code_search` | `POST /projects/{project_id}/search` | Mapped |
+| `health_live` | `GET /health/live` | Mapped |
+| `health_ready` | `GET /health/ready` | Mapped |
+| `stack_info` | — | Not mapped |
+| `embedding_diagnostic` | — | Not mapped |
+
+**Gap.** `stack_info` and `embedding_diagnostic` have no Rust equivalent. Both are diagnostic-only
+and read state the Rust Core already holds internally, but they are not exposed. They should either be
+added or formally retired from the Rust surface; leaving them silently absent is the risk.
+
+**Consequence for parity claims.** PD-14 parity is behavioural, so the conformance fixtures remain the
+authority. The Rust HTTP surface is a transport binding and must not be treated as evidence of MCP
+parity. Any client that requires MCP still needs the Python Core.
+
+## 4. Error-to-HTTP mapping and Redis posture
+
+`AppError` carries a `Category`, and `Category::http_status` fixes the mapping. Every error response
+body has the same shape as the MCP payload:
+
+```json
+{"status": "error", "error_code": "<code>", "message": "<message>"}
+```
+
+| Category | Status | Example codes |
+| --- | --- | --- |
+| `NotFound` | `404` | `project_not_found`, `repository_not_found`, `branch_not_found`, `run_not_found`, `chunk_not_found`, `search_scope_error` |
+| `Conflict` | `409` | `project_slug_conflict`, `repository_identity_conflict`, `branch_already_exists`, `branch_mismatch`, `active_run_exists`, `invalid_run_transition`, `run_not_active`, `chunk_conflict` |
+| `InvalidInput` | `422` | `invalid_search_query`, `invalid_search_limit`, `invalid_canonical_key`, `invalid_local_path`, `invalid_run_input`, `invalid_chunk_input`, `tool_input` |
+| `Unavailable` | `503` | `application_not_ready`, `schema_incompatible`, `local_only_registration` |
+| `Internal` | `500` | `registry_error`, `indexing_error`, `vector_store_error`, `embedding_error` |
+
+Two entries deserve attention because their status is easy to misread:
+
+- `search_scope_error` is `404`, not `422`. An unknown branch in a search is a scope that does not
+  exist, so it is a missing resource. A caller that retries with a corrected branch should treat this
+  as a lookup miss, not a validation failure.
+- `branch_mismatch` is `409`. The requested branch is valid but does not match the checkout; this is a
+  state conflict, not malformed input.
+
+**Redis is check-only.** The Rust Core opens a TCP connection to `REDIS_URL` at startup, reports
+reachability, and closes. It never reads or writes Redis. A failed probe is logged as a warning and
+does not fail startup, mirroring `database/redis.py` and `application.py`. Redis remains
+cache/coordination only and is not part of the retrieval or indexing correctness path.
+
+## 5. Reconciliation posture
+
+`src/reconcile.rs` implements Stage 4 of the provider-independent execution path: **non-destructive
+scanning and reporting only.**
+
+- `PgCodeChunksSource` reads PostgreSQL as the authoritative source and rebuilds record text in the
+  same form as the chunker, so the comparison is byte-identical to what was written.
+- `classify` returns `Matched`, `Stale`, or `OrphanNoRow`.
+- A stale `content_hash` alone classifies as `Stale`, never as an orphan, and therefore never
+  authorises deletion.
+- The only permitted mutation is backfill: ids present in PostgreSQL but absent from the backend are
+  re-upserted through the idempotent `sync.sync_records(...)` path.
+- **No deletes are performed at all.** Destructive deletion remains deferred to Incremental Stage 1
+  under PD-6, where it must satisfy the §7.6 three-condition gate.
+
+The reconciler stays unwired; `reconcile_interval_seconds = 0`. Wiring is a separate decision.
+
+## 6. Recorded divergences from Python
+
+These are deliberate. None breaks the shared contract fixtures, and none changes a wire contract
+that a Python client depends on.
+
+| Divergence | Python | Rust | Rationale |
+| --- | --- | --- | --- |
+| Error `error_type` | `VectorQueryError` carries `error_type` | `AppError` has no `error_type` field | The MCP payload is `{"status","error_code","message"}` only, so the field is not part of the contract. Dropping it is contract-compatible. |
+| Sync failure signalling | Raises | `sync_records` returns `Result<SyncSummary, AppError>` | Idiomatic Rust; the failure set is preserved in `SyncSummary.failures` rather than lost to an exception. |
+| Transport | MCP tools | HTTP routes | PD-14 parity is behavioural, not transport-level. See §3. |
+| Search limit errors | Exception with message | `422` with `invalid_search_limit_error` | Same semantic class, different carrier. |
+
+The `error_type` divergence is the one most likely to surprise a reader who assumes field parity.
+If a future contract test ever asserts on `error_type`, this row must be revisited first.
+
+## 7. Deferred work
+
+- **Stage 5**: remove raw-client access from the Python application layer
+  (`mcp_server._vector_clients()` at `mcp_server.py:194-199`), so the backend is the sole vector
+  owner. Not started.
+- **API-contract gap**: resolve `stack_info` and `embedding_diagnostic` (§3).
+- **Dashboard**: `services/dashboard` (Dioxus 0.7.10 with an independent Rust BFF) not started.
+- **Incremental Stage 0**: still deferred under PD-6; the Rust reconciler's destructive path remains
+  unimplemented by design.
