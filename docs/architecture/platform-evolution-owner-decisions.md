@@ -1,7 +1,8 @@
 # Code Memory Platform Evolution — Owner Decisions
 
-**Status:** All decisions **Proposed**. None approved. This document is individually answerable;
-each decision can be approved, deferred, or rejected independently.
+**Status:** PD-1, PD-3, PD-4, PD-8, and PD-10 are **Approved**; PD-6 is **Deferred**; all other
+decisions are **Proposed**. This document is individually answerable; each decision can be
+approved, deferred, or rejected independently.
 **Date:** 2026-12-21
 **Companion:** [platform-evolution-plan.md](platform-evolution-plan.md).
 
@@ -41,7 +42,11 @@ implementation to keep in sync without a proven bottleneck.
 
 **Dependencies.** Gates PD-2 (multi-Core orchestration) and phase P4.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☑ approved ☐ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Approved — Option A. The Rust Core is introduced now, alongside the
+Python Core, as the provider-independent execution path with Qdrant as the only initial vector
+provider. Implementation authorized. (Supersedes the recommendation of B.)
 
 ---
 
@@ -87,7 +92,11 @@ indexing (Stage 1). Doing it earlier is speculative.
 
 **Dependencies.** A and C require PD-4. Gates phase P1.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☑ approved ☐ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Approved — Option B. Operator-facing audience first (health,
+schema, reconciliation, runs). Implementation authorized for the operator surface. (Supersedes the
+recommendation of C.)
 
 ---
 
@@ -110,7 +119,10 @@ indexing (Stage 1). Doing it earlier is speculative.
 
 **Dependencies.** Gates PD-3 (A/C) and phase P0. Interacts with OQ-1 and ownership Layer 1.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☑ approved ☐ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Approved — Option A. Token/API-key authentication at the gateway;
+identity maps to projects. Implementation authorized. Option B (session/OAuth) is not approved here.
 
 ---
 
@@ -159,7 +171,11 @@ reconciler (§7.6). It is the lowest-risk unblock.
 
 **Dependencies.** Gates PD-1 (Rust Core), phase P3, and downstream P4/P5. Honours OD-1…OD-8.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☐ approved ☑ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Deferred. Incremental-indexing Stage 0 execution and its migration
+are deferred; the design remains as recorded. (Supersedes the recommendation of A.) PD-1 was
+approved independently of this deferral.
 
 ---
 
@@ -211,7 +227,11 @@ Redis 8 Search); MBR-01…MBR-11 Proposed; UQ-1…UQ-11 open. ADR-002 currently 
 
 **Dependencies.** Interacts with ADR-002, MBR-01…MBR-11, UQ register. Gates phase P6.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☑ approved ☐ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Approved — Option A. Qdrant remains the only vector backend,
+behind the provider-independent contract (PD-10). MBR-01…MBR-11 remain Proposed. (Matches the
+recommendation.)
 
 ---
 
@@ -266,7 +286,11 @@ Capability negotiation is cheap at contract-design time and expensive to retrofi
 
 **Dependencies.** Gates assessment §J Phases 2–3 and platform phase P6. Mirrors MBR-02/MBR-09.
 
-**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+**Implementation authorization:** ☐ proposed ☑ approved ☐ deferred ☐ rejected
+
+**Owner decision (2026-12-21).** Approved — Option A. The assessment §C.1/§C.2 contract is adopted
+as the portable layer, with capability negotiation. Implementation authorized. (Matches the
+recommendation.)
 
 ---
 
@@ -758,16 +782,16 @@ Recorded here for resolution; not resolved by editing the source documents.
 
 | Decision | Owner decision | Date | Notes |
 | --- | --- | --- | --- |
-| PD-1 | *(pending)* | | |
+| PD-1 | Approved — Option A | 2026-12-21 | Rust Core introduced alongside Python; provider-independent execution path, Qdrant-only initial provider. |
 | PD-2 | *(pending)* | | |
-| PD-3 | *(pending)* | | |
-| PD-4 | *(pending)* | | |
+| PD-3 | Approved — Option B | 2026-12-21 | Operator-facing audience first. |
+| PD-4 | Approved — Option A | 2026-12-21 | Token/API-key auth at the gateway; identity maps to projects. |
 | PD-5 | *(pending)* | | |
-| PD-6 | *(pending)* | | |
+| PD-6 | Deferred | 2026-12-21 | Incremental Stage 0 execution and its migration deferred; PD-1 approved independently. |
 | PD-7 | *(pending)* | | |
-| PD-8 | *(pending)* | | |
+| PD-8 | Approved — Option A | 2026-12-21 | Qdrant only, behind the provider-independent contract. |
 | PD-9 | *(pending)* | | |
-| PD-10 | *(pending)* | | |
+| PD-10 | Approved — Option A | 2026-12-21 | Assessment §C.1/§C.2 contract adopted with capability negotiation. |
 | PD-11 | *(pending)* | | |
 | PD-12 | *(pending)* | | |
 | PD-13 | *(pending)* | | |
@@ -786,6 +810,13 @@ Recorded here for resolution; not resolved by editing the source documents.
 
 No decision in this document is approved by recording it. Implementation begins only when the
 owner sets the corresponding **Implementation authorization** field to *approved*.
+
+**Additional owner direction (2026-12-21), recorded without a PD entry.** The Dashboard UI is
+mandated to be built with **Dioxus** (Rust), with an independent Rust backend that builds, runs, and
+deploys without the Rust Core and without a mandatory Node.js runtime. Baseline at recording time:
+Dioxus framework 0.7.10 (latest stable on crates.io), Dioxus CLI 0.7.12; 0.8.x is alpha-only and is
+not the production baseline. This mandates the UI technology only; it does not alter PD-3 (audience)
+or PD-4 (authentication), and PD-14/PD-15 remain Proposed.
 
 ---
 
