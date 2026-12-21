@@ -9,13 +9,19 @@
 //! The application layer depends only on [`contract::VectorStoreBackend`];
 //! provider types stay inside [`qdrant`].
 
+pub mod apperror;
 pub mod capabilities;
+pub mod chunker;
 pub mod config;
 pub mod contract;
+pub mod discovery;
+pub mod embedding;
 pub mod errors;
 pub mod factory;
+pub mod pg;
 pub mod qdrant;
 pub mod qualification;
+pub mod registry;
 pub mod tuning;
 
 pub use capabilities::{BackendCapabilities, MANDATORY_CAPABILITIES, OPTIONAL_CAPABILITIES};

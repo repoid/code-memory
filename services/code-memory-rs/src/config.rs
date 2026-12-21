@@ -29,6 +29,11 @@ pub const DEFAULT_INDEXING_WORKERS: i64 = 1;
 pub const DEFAULT_RECONCILE_INTERVAL_SECONDS: i64 = 0;
 pub const DEFAULT_CORE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CORE_PORT: u16 = 8001;
+pub const DEFAULT_EMBEDDING_MODEL: &str = "unsloth/Qwen3-Embedding-0.6B";
+pub const DEFAULT_WORKSPACE_ROOT: &str = "/repos";
+pub const DEFAULT_APP_ENV: &str = "development";
+
+const APP_ENVS: &[&str] = &["development", "production", "test"];
 
 const MAX_INDEXING_BATCH_SIZE: i64 = 256;
 const MAX_INDEXING_WORKERS: i64 = 64;
@@ -41,6 +46,8 @@ pub struct Settings {
     pub qdrant_url: String,
     pub qdrant_api_key: Option<String>,
     pub embedding_base_url: String,
+    pub embedding_api_key: Option<String>,
+    pub embedding_model: String,
     pub embedding_dimensions: usize,
     pub qdrant_code_collection: String,
     pub qdrant_memory_collection: String,
@@ -51,6 +58,8 @@ pub struct Settings {
     pub indexing_batch_size: i64,
     pub indexing_workers: i64,
     pub reconcile_interval_seconds: i64,
+    pub workspace_root: String,
+    pub app_env: String,
     pub core_host: String,
     pub core_port: u16,
 }
@@ -111,6 +120,9 @@ impl Settings {
                 "config",
             ));
         }
+
+        let embedding_model = defaulted("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL);
+        let embedding_api_key = optional("EMBEDDING_API_KEY");
 
         let embedding_dimensions: usize = optional("EMBEDDING_DIMENSIONS")
             .map(|value| {
@@ -190,6 +202,19 @@ impl Settings {
             DEFAULT_RECONCILE_INTERVAL_SECONDS,
         )?;
 
+        let app_env = defaulted("APP_ENV", DEFAULT_APP_ENV);
+        if !APP_ENVS.contains(&app_env.as_str()) {
+            return Err(invalid(
+                "APP_ENV",
+                &format!("must be one of: {}", APP_ENVS.join(", ")),
+            ));
+        }
+
+        let workspace_root = defaulted("WORKSPACE_ROOT", DEFAULT_WORKSPACE_ROOT);
+        if !workspace_root.starts_with('/') {
+            return Err(invalid("WORKSPACE_ROOT", "must be an absolute path"));
+        }
+
         let core_port: u16 = optional("CORE_PORT")
             .map(|value| {
                 value
@@ -205,6 +230,8 @@ impl Settings {
             qdrant_url,
             qdrant_api_key: optional("QDRANT_API_KEY"),
             embedding_base_url,
+            embedding_api_key,
+            embedding_model,
             embedding_dimensions,
             qdrant_code_collection: defaulted(
                 "QDRANT_CODE_COLLECTION",
@@ -224,6 +251,8 @@ impl Settings {
             indexing_batch_size,
             indexing_workers,
             reconcile_interval_seconds,
+            workspace_root,
+            app_env,
             core_host: defaulted("CORE_HOST", DEFAULT_CORE_HOST),
             core_port,
         })
