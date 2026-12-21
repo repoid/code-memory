@@ -42,7 +42,7 @@ fn slug_re() -> &'static Regex {
     })
 }
 
-fn sha_re() -> &'static Regex {
+pub(crate) fn sha_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{40}$").expect("sha pattern is a valid regex"))
 }
@@ -273,11 +273,14 @@ pub fn validate_local_path(
     Ok(Some(normalized))
 }
 
-fn is_database_error(error: &sqlx::Error) -> bool {
+pub(crate) fn is_database_error(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(_))
 }
 
-fn map_sqlx<T>(stage: &'static str, result: Result<T, sqlx::Error>) -> Result<T, AppError> {
+pub(crate) fn map_sqlx<T>(
+    stage: &'static str,
+    result: Result<T, sqlx::Error>,
+) -> Result<T, AppError> {
     result.map_err(|error| {
         tracing::warn!(stage, %error, "registry database operation failed");
         AppError::registry_error(format!("{stage} failed"))
@@ -285,7 +288,7 @@ fn map_sqlx<T>(stage: &'static str, result: Result<T, sqlx::Error>) -> Result<T,
 }
 
 const PROJECT_COLUMNS: &str = "id, slug, display_name, description, created_at, updated_at";
-const REPOSITORY_COLUMNS: &str = "id, project_id, canonical_key, remote_url, name, description, local_path, created_at, updated_at";
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, project_id, canonical_key, remote_url, name, description, local_path, created_at, updated_at";
 const BRANCH_COLUMNS: &str =
     "id, repository_id, branch_name, head_commit_sha, is_default, created_at, updated_at";
 

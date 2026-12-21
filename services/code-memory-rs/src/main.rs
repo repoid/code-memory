@@ -1,30 +1,27 @@
 //! Rust Core service entry point.
 //!
-//! Configuration is parsed and validated, the backend is constructed and
-//! qualified, collections are ensured, and the process serves health endpoints
-//! until a termination signal arrives. The backend is closed exactly once, by the
-//! service that owns it.
+//! Configuration is parsed and validated, the vector backend is constructed and
+//! qualified, the three collections are ensured, PostgreSQL is connected and its
+//! schema gate evaluated, and the process serves the application surface until a
+//! termination signal arrives. The backend is closed exactly once, by the service
+//! that owns it.
+//!
+//! Redis is check-only here, mirroring `database/redis.py`: it is constructed,
+//! pinged, and closed. Rust Core never reads or writes it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json};
-use axum::routing::get;
-use serde_json::{Value, json};
+use axum::routing::{get, post};
 use tracing::{error, info, warn};
 
+use code_memory_rs::api::{self, AppState};
 use code_memory_rs::config::{REQUIRED_EMBEDDING_DIMENSIONS, Settings};
-use code_memory_rs::contract::{Distance, VectorStoreBackend};
+use code_memory_rs::contract::Distance;
+use code_memory_rs::embedding::OpenAiEmbeddingProvider;
 use code_memory_rs::errors::VectorStoreError;
 use code_memory_rs::factory::{create_backend, validate_qualification};
-
-struct AppState {
-    backend: Arc<dyn VectorStoreBackend>,
-    qualified: Arc<AtomicBool>,
-}
+use code_memory_rs::pg::PgStore;
 
 #[tokio::main]
 async fn main() {
@@ -68,14 +65,58 @@ async fn run() -> Result<(), VectorStoreError> {
         info!(collection = %collection, created = created_flag, "Collection ensured");
     }
 
-    let state = Arc::new(AppState {
-        backend: created.backend.clone(),
-        qualified: Arc::new(AtomicBool::new(true)),
-    });
+    let store = PgStore::connect(&settings.database_url)
+        .await
+        .map_err(|error| {
+            VectorStoreError::backend_unavailable(format!("Database: {}", error), "database")
+        })?;
+    let diagnostic = store.schema().cached();
+    if !diagnostic.compatible() {
+        return Err(VectorStoreError::config(diagnostic.describe(), "schema"));
+    }
+    info!(revision = ?diagnostic.actual_revision, "Schema gate compatible");
+
+    check_redis(&settings).await?;
+
+    let embeddings = Arc::new(
+        OpenAiEmbeddingProvider::new(
+            &settings.embedding_base_url,
+            &settings.embedding_model,
+            settings.embedding_api_key.as_deref(),
+            settings.embedding_dimensions,
+        )
+        .map_err(|error| VectorStoreError::backend_unavailable(error.to_string(), "embedding"))?,
+    );
+    info!(model = %settings.embedding_model, "Embedding provider constructed");
+
+    let state = Arc::new(AppState::new(
+        store.pool().clone(),
+        created.backend.clone(),
+        embeddings,
+        settings.clone(),
+    ));
 
     let app = Router::new()
-        .route("/health/live", get(liveness))
-        .route("/health/ready", get(readiness))
+        .route("/health/live", get(api::health_live))
+        .route("/health/ready", get(api::health_ready))
+        .route(
+            "/projects",
+            post(api::project_create).get(api::project_list),
+        )
+        .route("/projects/{project_id}", get(api::project_get))
+        .route(
+            "/projects/{project_id}/repositories",
+            post(api::repository_register).get(api::repository_list),
+        )
+        .route(
+            "/projects/{project_id}/repositories/{repository_id}",
+            get(api::repository_get),
+        )
+        .route(
+            "/projects/{project_id}/repositories/{repository_id}/index",
+            post(api::repository_index),
+        )
+        .route("/projects/{project_id}/search", post(api::code_search))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(settings.listen_addr())
@@ -97,36 +138,26 @@ async fn run() -> Result<(), VectorStoreError> {
     Ok(())
 }
 
-async fn liveness() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({"status": "ok"})))
-}
-
-async fn readiness(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.backend.health().await {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "qualified": state.qualified.load(Ordering::Acquire),
-                "backend": state.backend.name(),
-                "collections": report.collections,
-            })),
-        ),
+/// Redis is a liveness dependency only. It is checked and closed, never used.
+async fn check_redis(settings: &Settings) -> Result<(), VectorStoreError> {
+    match tokio::net::TcpStream::connect(redis_addr(&settings.redis_url)).await {
+        Ok(_) => {
+            info!("Redis reachable");
+            Ok(())
+        }
         Err(error) => {
-            warn!(kind = error.kind(), %error, "Readiness check failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "status": "unavailable",
-                    "qualified": state.qualified.load(Ordering::Acquire),
-                    "backend": state.backend.name(),
-                    "kind": error.kind(),
-                    "message": error.to_string(),
-                    "context": error.context(),
-                })),
-            )
+            warn!(%error, "Redis unreachable; it is check-only and non-fatal");
+            Ok(())
         }
     }
+}
+
+fn redis_addr(url: &str) -> &str {
+    url.trim_start_matches("redis://")
+        .trim_start_matches("rediss://")
+        .split('/')
+        .next()
+        .unwrap_or(url)
 }
 
 async fn shutdown_signal() {
@@ -155,7 +186,3 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 }
-
-/// Placeholder so the unused-import lint does not fire on the value type.
-#[allow(dead_code)]
-fn _assert_value(_: Value) {}

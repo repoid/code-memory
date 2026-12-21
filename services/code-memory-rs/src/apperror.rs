@@ -151,6 +151,10 @@ impl AppError {
 
     // --- Indexing errors (indexing/errors.py) ---
 
+    pub fn indexing_error(message: impl Into<String>) -> Self {
+        Self::new("indexing_error", message, Category::Internal)
+    }
+
     pub fn local_path_unavailable(reason: &str, local_path: Option<&str>) -> Self {
         let detail = match local_path {
             Some(path) => format!(" ({path})"),
