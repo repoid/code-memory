@@ -6,7 +6,8 @@ each decision can be approved, deferred, or rejected independently.
 **Companion:** [platform-evolution-plan.md](platform-evolution-plan.md).
 
 Conventions:
-- **Current state** — verified repo fact (git `main` @ `1ddb116`, 2026-12-21).
+- **Current state** — verified repo fact (git `main` @ `bbd3396`, 2026-12-21; the `1ddb116`
+  baseline referenced in earlier revisions is superseded by `db1cd64` and `bbd3396`).
 - **Options** — mutually exclusive choices.
 - **Recommendation** — the author's suggestion, not an approval.
 - **Consequences** — what follows from each option.
@@ -238,6 +239,426 @@ independent-deployment or Sentinel-non-reuse rules.
 
 ---
 
+## PD-10 — Compatibility contract and capability negotiation
+
+**Current state.** Qdrant-specific calls are already isolated behind two seams
+(`sync/writepath.py` `QdrantSyncService` and `retrieval/search.py`); assessment §C.1 already
+specifies a mandatory `VectorStoreBackend` contract with `capabilities()` and `CapabilityError`.
+No contract exists in code.
+
+**Options.**
+- **A. Adopt the assessment §C.1/§C.2 contract as the portable layer** (mandatory: dense search,
+  metadata filtering, CRUD incl. `get_by_ids(with_vectors=True)`, batch interface; optional:
+  partial update, sparse, hybrid, FTS, quantization, advanced ranking, distributed, replication).
+- **B. Design a thinner contract** (search + CRUD only) and defer capability negotiation.
+- **C. Defer any contract until a second backend is approved.**
+
+**Recommendation.** A. The mandatory set is exactly what the existing write path, reconciliation,
+and isolation already depend on, so it is derivable from implementation rather than speculation.
+Capability negotiation is cheap at contract-design time and expensive to retrofit.
+
+**Consequences.**
+- A: adapters implement a bounded mandatory surface plus declared optional extensions; unsupported
+  mandatory capability fails validation instead of silently downgrading.
+- B: capability gaps would be discovered at integration time.
+- C: extraction work is delayed; Qdrant stays coupled.
+
+**Dependencies.** Gates assessment §J Phases 2–3 and platform phase P6. Mirrors MBR-02/MBR-09.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-11 — Compatibility mode versus native-tuned mode
+
+**Current state.** Neither the assessment nor the owner review mentions configuration modes other
+than normal vs migration mode (assessment §E.1). No tuning-profile scheme exists.
+
+**Options.**
+- **A. Two explicit modes.** `compatibility` pins cross-provider semantics (mandatory contract only,
+  conservative provider settings) so one deployment can switch backends with identical behaviour.
+  `native_tuned` permits provider-specific settings for throughput/latency/recall.
+- **B. Single mode** with provider defaults only.
+- **C. Per-request mode selection.**
+
+**Recommendation.** A. It makes "same deployment, different backend" a real operation instead of a
+documentation claim, and it makes the tuned path opt-in rather than a surprise.
+
+**Consequences.**
+- A: two validated settings surfaces; migration between them is an explicit operator action;
+  `native_tuned` settings must be re-validated whenever the backend changes.
+- B: no way to express deliberate provider tuning without leaking it into compatibility.
+- C: per-request switching is rejected — settings affect index build and query cost, not a request
+  attribute.
+
+**Dependencies.** Gates the tuning-profile scheme (PD-12). Extends, not replaces, the assessment
+§E.1 normal/migration mode distinction.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-12 — Tuning profiles and provider-specific settings
+
+**Current state.** No named profiles exist in any document. Provider-specific tunables are
+recorded per provider (assessment §D): LanceDB `nprobes`/`search_effort`/`bypass_vector_index`,
+pgvector `ef_search`/`ivfflat.probes`/`max_scan_tuples`, Redis `EF_RUNTIME`/`EPSILON`, Qdrant
+rescore/oversampling. Profiles would be net-new.
+
+**Options.**
+- **A. Named workload profiles** (`balanced`, `low_latency`, `high_throughput`, `low_memory`,
+  `high_recall`) mapped per provider, plus a free-form override namespace.
+- **B. Raw per-provider settings only**, no named profiles.
+- **C. One global tuning value applied to every provider.**
+
+**Recommendation.** A with B as the escape hatch. Profiles communicate intent; the override
+namespace prevents the profile set from becoming a ceiling. Option C is wrong: the same nominal
+value ("fast") maps to different knobs and different costs per provider.
+
+**Consequences.**
+- A: profiles are deployment-scoped (workload/collection), documented per provider, and only
+  meaningful inside `native_tuned`. No profile may be marked "measured" until §H.4 benchmarks run.
+- B: operators re-derive mappings each time; intent is lost.
+- C: false equivalence across providers.
+
+**Dependencies.** Requires PD-11. Benchmark evidence from assessment §J Phase 14 must precede any
+capacity or performance claim.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-13 — Configuration scope and runtime reconfiguration
+
+**Current state.** `Settings` is process-scoped and read at startup (`config/settings.py`); no
+reload path exists. `reconcile_interval_seconds=0` shows the existing pattern of a static startup
+value.
+
+**Options.**
+- **A. Static, startup-validated configuration** — backend, mode, and profile are chosen once and
+  changing them requires restart.
+- **B. Reloadable configuration** with hot swap of backends.
+- **C. Per-request configuration.**
+
+**Recommendation.** A for the Python implementation slice; revisit only if the Dashboard surfaces
+change how operators configure Cores (PD-3). Hot swap is the largest hidden cost: index build,
+collection pinning, and open connection pools are startup-shaped state.
+
+**Consequences.**
+- A: config errors fail at startup with sanitised messages; reconfiguration is an operator action.
+- B: requires a defined drain/rollback story before any provider change.
+- C: rejected — the settings surface is not request-shaped.
+
+**Dependencies.** Interacts with PD-11 (mode switching) and the Dashboard control-plane design in
+`platform-evolution-plan.md` §5.2.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-14 — Python/Rust contract parity
+
+**Current state.** Python implements the contract (this task's bounded slice). No Rust Core exists;
+`platform-evolution-plan.md` §5.1 proposes a Rust Core mirroring a `VectorBackend` trait, outside
+the assessment's scope.
+
+**Options.**
+- **A. Shared behavioural contract tests** that both implementations must pass, with Python as the
+  reference implementation and Rust independently deployable.
+- **B. Rust mirrors the Python API surface exactly.**
+- **C. Separate contracts per language.**
+
+**Recommendation.** A. Language-level API parity is not the goal; behavioural parity is. Rust must
+not require the Dashboard, and must not be forced to embed a Node runtime.
+
+**Consequences.**
+- A: one fixture set defines correctness for both cores; divergence is caught by shared tests.
+- B: forces Rust into Python-shaped ergonomics.
+- C: correctness claims stop being comparable.
+
+**Dependencies.** Gates Rust implementation beyond the contract/benchmark plan (Part D). No Rust
+service directory is created until PD-1 is approved for implementation.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-15 — TypeScript boundaries
+
+**Current state.** `services/` contains only `code-memory` (Python) and `unsloth-vulkan`; no
+Dashboard, no TS Core, no Node runtime in either core path.
+
+**Options.**
+- **A. No Node/TypeScript runtime in either Core.** Share grammar and query definitions plus
+  conformance fixtures; keep hot paths native in Python and Rust.
+- **B. A TypeScript subprocess inside each Core** for shared logic.
+- **C. A TypeScript service as the integration layer.**
+
+**Recommendation.** A. There is no demonstrated need for Node in a CPU-bound indexing/retrieval
+path, and a subprocess would add a runtime dependency to both cores for unproven benefit. Shared
+artefacts should be data (schemas, fixtures, grammar), not a process.
+
+**Consequences.**
+- A: shared definitions are consumed as files; any drift is caught by the shared contract fixtures.
+- B: two runtime dependencies per core, plus process-management failure modes.
+- C: a new service to operate, with no current consumer.
+
+**Dependencies.** Interacts with PD-3 (Dashboard is a separate service, not a core runtime
+dependency).
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-16 — Benchmark and Rust promotion criteria
+
+**Current state.** No benchmark results exist anywhere. Assessment §H.4 is methodology only; the
+scale anchor is ~1.2k chunks (1184 points, 1024 dims, Cosine) — too small for scalability claims.
+`indexing_workers=1` is a configured value, not evidence that the GIL is the bottleneck.
+
+**Options.**
+- **A. Define promotion criteria now** (measurements required before any Rust Core commitment),
+  then run benchmarks as part of assessment §J Phase 14.
+- **B. Commit to Rust on architectural grounds and benchmark later.**
+- **C. Benchmark without published criteria.**
+
+**Recommendation.** A. The criteria must be written before results exist so the numbers decide, not
+the expectation.
+
+**Consequences.**
+- A: promotion of a Rust Core requires measured throughput/latency/memory evidence on the target
+  workload, recorded hardware, and a comparison against the Python core under identical settings.
+- B: a large implementation lands before the case for it is demonstrated.
+- C: results are read post hoc.
+
+**Dependencies.** Requires PD-14 (parity fixtures) and assessment §H.4 execution. No results may be
+claimed as measured until they are actually run.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-17 — Adapter implementation priority
+
+**Current state.** Assessment §J already orders adapters 7–12 (pgvector, LanceDB, MongoDB, Redis,
+Vespa) with mandatory core Phases 2–8 and optional 9–12; MBR-04/06/07 recommend deferral of
+LanceDB, MongoDB, and Redis.
+
+**Options.**
+- **A. Extract behind the contract first, pgvector next, defer the rest** (aligns with MBR-02,
+  MBR-03, MBR-04, MBR-06, MBR-07).
+- **B. Build adapters in provider-popularity order.**
+- **C. Build the full six-provider scope at once.**
+
+**Recommendation.** A. This task's bounded slice is exactly the extraction step (C3): a
+provider-independent contract with the existing Qdrant implementation moved behind it, behaviour
+unchanged. The pgvector adapter is the next candidate because it needs no new server process.
+
+**Consequences.**
+- A: bounded surface; each added adapter is justified by a demonstrated requirement.
+- B: adapters land without consumers.
+- C: six adapters before any second backend is approved.
+
+**Dependencies.** Requires PD-8 and PD-10. Confines the current slice to Qdrant only.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-18 — Multi-representation indexing adoption
+
+**Current state.** Only one representation is indexed today: line-window source chunks
+(`CHUNK_KIND="file"`, `indexing/chunker.py:15`). Symbol and block kinds exist in the schema but are
+unused. No file metadata, dependency graph, or summary representations exist. Embedding is
+single-profile (Unsloth, 1024 dims, ADR-001).
+
+**Options.**
+- **A. Adopt multi-representation indexing** with search-optimized text and architecture/decision
+  documents embedded by default; symbol signatures and summaries embedded only when a benchmark shows
+  measured benefit (no redundant embeddings without evidence).
+- **B. Embed every representation by default** (maximum recall, higher cost).
+- **C. Keep single-representation indexing** (status quo; no new representations).
+
+**Recommendation.** A. Embedding is the dominant indexing cost; each representation must earn its
+embedding by a measured retrieval contribution (§13 of the companion design). Deterministic
+metadata/dependency representations cost nothing and need no embedding.
+
+**Consequences.**
+- A: richer retrieval; index grows but only where justified; benchmark gate prevents cost creep.
+- B: higher embedding cost and storage; redundant embeddings for representations that may not help.
+- C: no improvement in multi-file understanding; symbol/path lookup stays absent.
+
+**Dependencies.** Interacts with PD-5 (semantic chunking) and ADR-001 (re-embedding on model change).
+Gates the retrieval-efficiency phase.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-19 — Context Assembly Engine adoption
+
+**Current state.** No context assembly exists. `code_search` returns raw snippets truncated at 2000
+chars (`retrieval/search.py:33-35`); no dedup, overlap removal, source expansion, or budget
+allocation. No global token budget exists anywhere.
+
+**Options.**
+- **A. Adopt a Context Assembly and Optimization Engine** that allocates a token budget, deduplicates,
+  expands source on demand, validates coverage, and reports incomplete context explicitly.
+- **B. Keep raw snippet return** (status quo).
+- **C. Adopt assembly without a server-enforced budget** (best-effort).
+
+**Recommendation.** A with a server-enforced budget (§8 of the companion design). The engine
+optimizes for sufficient context, never arbitrary truncation, and reports omissions explicitly.
+
+**Consequences.**
+- A: smaller, verifiable context; explicit incomplete-context reporting; dependency-closure items kept.
+- B: agents receive oversized or truncated context; token waste persists.
+- C: no hard guarantee; budgets are advisory only.
+
+**Dependencies.** Requires PD-20 (tokenizer adapters) for accurate counting. Gates the
+retrieval-efficiency phase.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-20 — Tokenizer adapter policy
+
+**Current state.** No tokenizer adapter exists. Character count is the only implicit sizing signal.
+The consuming models' tokenizers are unidentified.
+
+**Options.**
+- **A. Configurable tokenizer adapters** that report exact vs estimated counting; character count is
+  never treated as a token count; estimated counts are labelled in responses.
+- **B. Character-count approximation only** (cheapest, least accurate).
+- **C. Per-model exact tokenizers only** (most accurate, highest integration cost).
+
+**Recommendation.** A. Exact counting where a provider supplies a tokenizer; explicit estimates
+otherwise, always labelled. This keeps budgets honest without blocking on tokenizer availability.
+
+**Consequences.**
+- A: accurate budgets; honest labelling; adapter maintenance per provider.
+- B: budgets drift from true token counts; silent over/under-allocation.
+- C: accurate but expensive to maintain across providers.
+
+**Dependencies.** Gates PD-19. Interacts with PD-7 (embedding providers) and §5.6 provider categories.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-21 — Cache architecture adoption
+
+**Current state.** No caches exist. Redis is health-only (`database/redis.py:10-37`). No
+search-result, assembled-context, summary, embedding, or parser-artifact cache.
+
+**Options.**
+- **A. Adopt layered caches** (search-result, assembled-context, repository-summary, embedding,
+  parser/chunk-artifact), keyed by snapshot/branch/parser/embedding identity, with Redis as a
+  signal/cache layer and PostgreSQL remaining the durable store.
+- **B. Cache only embeddings** (cheapest repeated-work reduction).
+- **C. No caches** (status quo).
+
+**Recommendation.** A, phased: embedding cache first (largest repeated-work saving), then
+search-result and assembled-context caches. Never reuse data across incompatible snapshots, branches,
+parser versions, or embedding profiles.
+
+**Consequences.**
+- A: fewer repeated embeddings and retrievals; cache-invalidation complexity; Redis gains a role.
+- B: partial saving; repeated retrieval work persists.
+- C: every query re-embeds and re-retrieves; no repeated-work reduction.
+
+**Dependencies.** Embedding cache is gated by ADR-001 (model change ⇒ re-embed). Interacts with PD-8
+(Redis 8 Search as an independent deployment, conflict C-7).
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-22 — Hierarchical summaries policy
+
+**Current state.** No summaries exist. No file/module/repository summary columns or generation.
+No summarization tool.
+
+**Options.**
+- **A. Deterministic-first hierarchical summaries** (repository/subsystem/directory/file/symbol),
+  generated asynchronously, versioned and linked to source hashes, invalidated on source change,
+  never overriding source or approved decisions. LLM summaries optional and benchmark-gated.
+- **B. LLM summaries for every file** (richest, most expensive).
+- **C. No summaries** (status quo).
+
+**Recommendation.** A. Deterministic metadata summaries are cheap and reproducible; LLM summaries are
+justified only by a benchmark showing they improve repository-wide questions.
+
+**Consequences.**
+- A: repository-wide questions improve cheaply; candidate-selection policy needed to avoid summarizing
+  every file; provenance tracked.
+- B: high cost; summaries may drift from source; invalidation burden.
+- C: no repository-level understanding layer.
+
+**Dependencies.** Interacts with PD-18 (summary embeddings optional). Requires a candidate-selection
+policy (UQ-R4).
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-23 — Task-aware retrieval router
+
+**Current state.** One retrieval path (`code_search`, dense only). No intent classification, no
+lexical stage, no reranking, no progressive sequence.
+
+**Options.**
+- **A. Task-aware retrieval router** with deterministic intent classification (no mandatory LLM
+  call), a progressive stage sequence (exact → lexical → dense → optional rerank → dependency/source
+  expansion → context optimization), and reported (not silent) stage skips.
+- **B. Add lexical/rerank stages without a router** (fixed pipeline).
+- **C. Keep dense-only retrieval** (status quo).
+
+**Recommendation.** A. Intent-aware routing selects stages per task and skips stages whose
+preconditions are not met, reporting skips so the agent sees why a stage did not run.
+
+**Consequences.**
+- A: better per-task retrieval; deterministic by default; LLM only for ambiguous intent or optional
+  compression.
+- B: more stages but no per-task selection; some stages wasted on every query.
+- C: no lexical or exact-symbol path; code-to-code and NL-to-code share one path.
+
+**Dependencies.** Requires PD-18 (representations) and the compatibility contract (PD-10). Interacts
+with PD-5 (semantic chunking) and §5.5 search controls.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
+## PD-24 — Memory separation taxonomy
+
+**Current state.** Single `agent_memories` table with `memory_type ∈ {decision, preference, fact,
+convention, fix}` (`memory/service.py:39`). No episodic/source-knowledge separation. No semantic
+memory search. `sweep_expired` exists but is unwired.
+
+**Options.**
+- **A. Separate memory categories** (source knowledge, architecture decisions, project conventions,
+  episodic agent memory, operational diagnostics) with distinct retrieval priority and lifecycle;
+  approved decisions never overridden by source comments; a scheduler for `sweep_expired`.
+- **B. Keep the single taxonomy** (status quo).
+- **C. Add semantic memory search without category separation.**
+
+**Recommendation.** A. Distinct categories let retrieval prioritize approved decisions over
+semantically similar source comments and keep diagnostics out of ordinary retrieval.
+
+**Consequences.**
+- A: clearer priority and lifecycle; decisions protected; audit preserved; scheduler added.
+- B: no priority separation; decisions can be outranked by similar source text.
+- C: search improves but categories remain conflated.
+
+**Dependencies.** Preserves the ownership lattice, composite FKs, and TTL lifecycle. Interacts with
+OD-8 (PG authoritative) and OQ-1/CM-03 (caller identity, deferred).
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
 ## Roadmap matrix
 
 Separates what exists from what is planned. "Owner-approval-required" marks items that cannot
@@ -260,6 +681,21 @@ start without a PD above.
 | Incremental Stage 1 + §7.6 reconciler | **New design** | P5 | **PD-6** | Supersedes skeleton |
 | Embedding providers (Voyage) | **New design** | P6 | **PD-7** | Anthropic has no embedding API |
 | Vector backends | **New design / future** | P6 | **PD-8** | MBR register |
+| Vector-backend compatibility contract | **Existing design** | P6 | **PD-10** | Assessment §C.1/§C.2 |
+| Compatibility vs native-tuned modes | **New design** | P6 | **PD-11** | No mode scheme exists today |
+| Tuning profiles | **New design** | P6 | **PD-12** | Net-new; needs §H.4 measurements |
+| Configuration scope / reload | **Existing (static)** | P6 | **PD-13** | Startup-validated today |
+| Python/Rust contract parity | **New design** | P4 | **PD-14** | Shared fixtures, Python reference |
+| TypeScript boundaries | **New design** | P4 | **PD-15** | No Node runtime in either Core |
+| Benchmark / Rust promotion criteria | **New design** | P4 | **PD-16** | §H.4 methodology only, no results |
+| Adapter priority | **New design** | P6 | **PD-17** | Extract first; pgvector next |
+| Multi-representation indexing | **New design** | Retrieval-efficiency | **PD-18** | Embed only with measured benefit |
+| Context Assembly Engine | **New design** | Retrieval-efficiency | **PD-19, PD-20** | Server-enforced token budget |
+| Tokenizer adapters | **New design** | Retrieval-efficiency | **PD-20** | Exact vs estimated counting |
+| Cache architecture | **New design** | Retrieval-efficiency | **PD-21** | Redis signal/cache layer |
+| Hierarchical summaries | **New design** | Retrieval-efficiency | **PD-22** | Deterministic-first |
+| Task-aware retrieval router | **New design** | Retrieval-efficiency | **PD-23** | No mandatory LLM call |
+| Memory separation taxonomy | **New design** | Retrieval-efficiency | **PD-24** | Preserves ownership lattice |
 | Multi-Core orchestration | **Future** | P7 | **PD-2** | Requires PD-1 |
 | Deployment bundles | **New design** | P8 | **PD-9** | Additive overlays |
 | Multi-user / multi-branch | **Future** | P0+P1 | **PD-4** | Identity layer first |
@@ -295,6 +731,21 @@ Recorded here for resolution; not resolved by editing the source documents.
 | PD-7 | *(pending)* | | |
 | PD-8 | *(pending)* | | |
 | PD-9 | *(pending)* | | |
+| PD-10 | *(pending)* | | |
+| PD-11 | *(pending)* | | |
+| PD-12 | *(pending)* | | |
+| PD-13 | *(pending)* | | |
+| PD-14 | *(pending)* | | |
+| PD-15 | *(pending)* | | |
+| PD-16 | *(pending)* | | |
+| PD-17 | *(pending)* | | |
+| PD-18 | *(pending)* | | |
+| PD-19 | *(pending)* | | |
+| PD-20 | *(pending)* | | |
+| PD-21 | *(pending)* | | |
+| PD-22 | *(pending)* | | |
+| PD-23 | *(pending)* | | |
+| PD-24 | *(pending)* | | |
 
 No decision in this document is approved by recording it. Implementation begins only when the
 owner sets the corresponding **Implementation authorization** field to *approved*.

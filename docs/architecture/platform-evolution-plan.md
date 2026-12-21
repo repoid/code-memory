@@ -42,8 +42,9 @@ the owner-decisions document, never silently resolved.
 
 ## 2. Verified current architecture (baseline)
 
-Facts below were verified against the repository on 2026-12-21 (git `main` @ `1ddb116`, clean
-except the untracked review document).
+Facts below were verified against the repository on 2026-12-21 (git `main` @ `bbd3396`, clean tree;
+the earlier baseline `1ddb116` cited here was superseded by `db1cd64` and `bbd3396`, both of which
+are documentation-only commits that add no runtime behaviour).
 
 ### 2.1 Services
 
@@ -226,9 +227,30 @@ and documentation — plus operational visibility (health, schema state, reconci
 backend-for-frontend (BFF) that calls the existing MCP tools and, later, the Rust Core worker API.
 No direct PostgreSQL access from the frontend.
 
-**Relationship to the existing service.** The Dashboard is a *client* of the Core, not a fork. It
-reuses the 10 MCP tools via Streamable HTTP and adds read-only operational endpoints derived from
-`/health/ready` and `stack_info`.
+**Relationship to the existing service.** The Dashboard is a *control plane*, not a proxy and not
+a fork. It is a genuinely independent service that:
+
+- **owns its own configuration persistence** — provider endpoints, credentials, tuning profiles,
+  and registration state are stored by the Dashboard itself, not read from the Core's environment;
+- **connects to multiple Cores** — a single Dashboard may drive several Python Cores and/or Rust
+  Cores simultaneously, each with its own backend selection;
+- **connects to its own databases and providers** — the Dashboard holds its own PostgreSQL (or
+  equivalent) connection and its own provider connections, so it does not inherit the Core's
+  `Settings`;
+- **registers and removes Cores dynamically** — a Core is added or removed at runtime without
+  restarting the Dashboard;
+- **validates before applying, and replaces safely at runtime** — a configuration change is checked
+  against the target Core's declared capabilities before it is applied, and a rejected change leaves
+  the previous configuration in effect (no partial application);
+- **reports distinct health states** — liveness, connectivity, readiness, and functional health are
+  four separate signals, never collapsed into one indicator;
+- **degrades when Cores are down** — the Dashboard stays up and usable when one or more Cores are
+  unreachable, showing the affected Core as degraded rather than failing the whole surface.
+
+**Agents do not need the Dashboard.** Indexing, retrieval, memory, and documentation operations run
+directly against a Core. The Dashboard is an operational and user-facing surface over Cores; it is
+not a runtime dependency of agent traffic. A Core therefore remains fully functional with the
+Dashboard stopped, and the Dashboard remains functional (in degraded mode) with a Core stopped.
 
 **AuthN dependency.** The Dashboard needs an authentication layer because OQ-1 (session
 authentication) is open and today every operation trusts a caller-asserted `project_id`. The
@@ -244,10 +266,27 @@ Dashboard cannot ship user accounts without resolving OQ-1. See owner-decisions 
 same commit → same chunks → stable reconciliation.
 
 **Proposal.** Introduce symbol-aware semantic chunking using the already-declared
-`tree-sitter-language-pack` dependency:
+`tree-sitter-language-pack` dependency, across a parser family rather than a single chunker:
 
-- Parse each file with the language pack; split on top-level symbols (functions, classes,
-  methods) with a max-size fallback to the current line-window chunker.
+- **Tree-sitter parsers** for source files: split on top-level and nested symbols — functions,
+  classes, methods, traits, and interfaces — so a chunk carries one coherent symbol rather than an
+  arbitrary line window.
+- **A dedicated Markdown parser** for documentation: headings and structure define boundaries;
+  line-window chunking is a poor fit for prose documents.
+- **Structured-document parsers** where a format justifies one (for example a manifest or config
+  format with real structure), only when the format's structure carries meaning that line windows
+  would destroy.
+- **Line-window fallback** preserved exactly as today for anything the parser family cannot handle,
+  so the existing behaviour remains reachable and the migration is incremental.
+- **Configurable parser and chunking profiles**: a deployment selects a parser family and chunking
+  profile; the selection is a configuration value, not a code path chosen per file.
+- **Deterministic output with version metadata.** Chunk boundaries derive from content plus grammar,
+  never from runtime state, so re-indexing the same commit reproduces the same chunks
+  (data-model.md §5). Every chunk records the **parser identity and grammar version** that produced
+  it, so a chunk's provenance survives a parser upgrade and a re-embedding event can be scoped to
+  the chunks affected by a specific grammar change.
+- Keep `CHUNK_KIND` extensible: `"file"` (today) vs `"symbol"` (new). Retrieval does not change;
+  only chunk granularity does.
 - Preserve the determinism invariant: chunk boundaries derive from content + grammar, never from
   runtime state, so re-indexing the same commit reproduces the same chunks (data-model.md §5).
 - Preserve byte-exact `content` per chunk so the SHA-256 `content_hash` stays verifiable
@@ -278,10 +317,50 @@ here. This plan only describes how the new components *use* it.
   unwired `sync/reconcile.py` skeleton at Stage 1. The skeleton is not deleted; it is superseded.
 - **OD-1…OD-8** binding decisions carry over unchanged. OD-9 (no Qdrant `run_id` payload field)
   remains DEFERRED.
+- **Watchers are hints, not authority.** A filesystem watcher may trigger re-evaluation of a path,
+  but the authoritative decision to re-index comes from a Git snapshot plus content-hash
+  reconciliation. A watcher event alone never changes an active snapshot, never deletes a chunk, and
+  never activates a run; it only asks the reconciliation path to look again. This keeps incremental
+  indexing correct across missed events, restarts, and out-of-order notifications.
 
 **Dependency:** incremental Stage 0 migration needs its own owner approval (OD-7). The Rust Core
 work that depends on Stage 1 cannot start until Stage 0 is approved and executed. See
 owner-decisions PD-6.
+
+### 5.4.1 Durable asynchronous indexing
+
+**Current state.** Indexing is synchronous within the request: `repository_index` runs discovery,
+chunking, embedding, persistence, and vector sync inline and returns the result. There is no job
+queue, no worker pool, and no durable record of in-flight or failed jobs. `INDEXING_WORKERS=1` is a
+configured value; it does not by itself demonstrate that the GIL is the bottleneck.
+
+**Proposal.** Indexing becomes a durable, asynchronous job with the following obligations:
+
+- **PostgreSQL is the durable job-state store.** Job state (queued, running, succeeded, failed,
+  cancelled) lives in PostgreSQL, transactionally, alongside the existing metadata. A job survives a
+  Core restart because its state was committed before the work ran.
+- **Redis is a signal and coordination layer only.** It may carry wake-up notifications and lease
+  hints, but it is **never the sole durable job-state store**: if Redis is lost, jobs are recoverable
+  from PostgreSQL. This keeps the existing Redis role (cache/coordination) intact and avoids making
+  the durable record volatile.
+- **Bounded workers with backpressure.** A fixed worker count consumes jobs; when the queue exceeds
+  its bound, producers are slowed or rejected rather than allowed to grow unbounded memory.
+- **Parallelism across stages, not within one stage.** Discovery, parsing, embedding, and vector
+  writes are pipelined so that different jobs occupy different stages concurrently. Within a single
+  job the ordering constraints still hold (PG-first writes, ADR-002 collection pinning).
+- **Leases.** A running job holds a lease; an expired lease allows another worker to reclaim the job,
+  so a crashed worker does not orphan work.
+- **Retry, cancellation, and recovery.** Retries are bounded and idempotent (UUIDv7 chunk ids make
+  re-transfer safe); cancellation is explicit; recovery re-enumerates unfinished jobs from
+  PostgreSQL at startup.
+- **Progress reporting.** Job progress is observable through the same operational surface as health,
+  so an operator can see a stalled job without reading logs.
+
+**Constraint.** The MCP tool surface is extended additively (§7.1); existing synchronous behaviour
+remains available so current clients are not broken by the change.
+
+**Open decision:** whether durable async indexing lands before or after the Rust Core. See
+owner-decisions PD-2.
 
 ### 5.5 Retrieval efficiency
 
@@ -291,6 +370,18 @@ owner-decisions PD-6.
 
 **Proposal (additive, no contract change):**
 
+- **Search controls.** Add explicit, validated controls: a **minimum score** threshold, an explicit
+  **result count**, **per-file and per-symbol limits** so one file cannot dominate a result set, a
+  **maximum context/snippet token budget** for the assembled result, and **parent-context expansion**
+  so a matched child chunk can be returned together with its enclosing symbol or heading. Each
+  control is bounded and validated at the same layer as the existing limit validation.
+- **Active-snapshot-only default.** Ordinary search returns hits from the active snapshot only;
+  historical chunks remain stored and retrievable by explicit request, never silently mixed in. This
+  depends on Stage 0/Stage 1 existing (§5.4) and does not change today's behaviour.
+- **Optional hybrid retrieval.** Lexical and dense retrieval may be combined when a backend declares
+  hybrid capability (assessment §C.2 lists it as optional), with reranking applied afterwards.
+  Hybrid is an extension capability, never a mandatory contract obligation, so a backend without it
+  still serves ordinary dense search.
 - **Query caching.** Cache query embeddings keyed by `(provider, model, query_text)` in Redis with
   a short TTL, to avoid re-embedding identical queries. Redis is already in the stack; this uses
   it as a cache only, never as a vector store.
@@ -304,18 +395,42 @@ owner-decisions PD-6.
 **Constraint.** Retrieval never falls back to another project's scope (ownership doc §Layer 1).
 Any efficiency work must preserve that.
 
+**Detailed design.** The full retrieval-efficiency, context-optimization, and token-reduction
+architecture — multi-representation indexing, adaptive chunking, hierarchical summaries, the Context
+Assembly Engine, tokenizer/budget adapters, cache architecture, async performance, memory separation,
+and the benchmark suite — is specified in
+[retrieval-efficiency-and-context-optimization.md](retrieval-efficiency-and-context-optimization.md).
+That document proposes new owner decisions PD-18…PD-24 (all Proposed, none approved) and changes no
+source, test, dependency, schema, migration, Compose file, vector-store data, or Git history.
+
 ### 5.6 Multiple providers
 
-Two provider axes exist; this plan separates them.
+Five provider categories exist. This plan separates them; conflating them is the source of most
+provider-config confusion.
+
+| Category | Role | Today | Status |
+| --- | --- | --- | --- |
+| **Embedding** | Turns text into vectors | Unsloth (OpenAI-compatible, `unsloth/Qwen3-Embedding-0.6B`, 1024 dims) | Implemented |
+| **Generation** | Turns prompts into text | none in Core | Not implemented |
+| **Reranking** | Re-scores candidate hits | none in Core | Not implemented |
+| **Vector storage** | Stores and searches vectors | Qdrant | Implemented |
+| **Metadata databases** | Authoritative ownership/provenance | PostgreSQL | Implemented |
+
+**Anthropic is a generation provider, not an embedding provider.** Anthropic exposes no embedding
+API; it cannot satisfy the embedding category. Any discussion of "adding Anthropic" refers to
+generation only. This is a standing constraint, not an open question.
 
 **Embedding providers** (behind `EmbeddingProvider`, `embeddings/base.py`):
 
 - Today: Unsloth (OpenAI-compatible, `unsloth/Qwen3-Embedding-0.6B`, 1024 dims).
-- Proposed additions: **Voyage AI** (the embedding provider; Anthropic has **no** embedding API —
-  this is a standing constraint). Any new provider must expose 1024 dims or trigger an ADR-001
-  re-embedding event.
+- Proposed additions: **Voyage AI** (the embedding provider). Any new provider must expose 1024 dims
+  or trigger an ADR-001 re-embedding event.
 - Provider selection is deployment-time (`EMBEDDING_BASE_URL`/`EMBEDDING_MODEL`), never
   per-request, so ADR-001 holds.
+
+**Generation and reranking providers** are new categories with no current implementation. They are
+out of scope for the current slice and are recorded here so that provider configuration is not
+modelled as a single "provider" abstraction covering all five categories.
 
 **Vector backends** (per the multi-backend assessment, MBR-01…MBR-11 Proposed):
 
@@ -375,6 +490,47 @@ declares which `.env` keys it requires (names only, no secrets in repo).
 
 **Constraint:** bundles do not change the Redis independent-deployment rule (§5.6) or the
 Sentinel-non-reuse rule.
+
+### 5.8.1 Independent component deployment
+
+Beyond bundles, each component is deployable on its own so a deployment can scale or replace one
+component without redeploying the others:
+
+| Component | Deployment unit | Depends on |
+| --- | --- | --- |
+| Dashboard | Its own service and its own database | Cores (optional — degraded mode when absent) |
+| Python Core | Its own service | PostgreSQL, vector backend, embedding provider |
+| Rust Core | Its own static binary | PostgreSQL, vector backend, embedding provider |
+| Vector storage | Its own service or embedded library, per backend | — |
+| Embedding provider | Its own service (or external endpoint) | — |
+
+The Core is the only component that must be co-located with a vector backend under the current
+design; the Dashboard and the two Cores are independently deployable, and storage and embedding
+providers are independently replaceable behind their contracts.
+
+### 5.8.2 Provider health, capability changes, and configuration versioning
+
+**Provider health.** Every provider category reports health through the same four-signal model as
+the Dashboard (§5.2): liveness, connectivity, readiness, and functional health. A provider that is
+reachable but misconfigured (wrong dimensions, unsupported capability) reports a distinct state from
+one that is unreachable, so an operator can distinguish "down" from "wrong".
+
+**Capability changes affecting a running deployment.** A provider may change its declared
+capabilities while a Core is running — a backend upgrade, a provider migration, or a configuration
+edit. The Core must:
+
+- **version its configuration** — every applied configuration carries a version, and the active
+  version is recorded;
+- **rollback** — a rejected or failed configuration change restores the previous version rather than
+  leaving a half-applied state;
+- **drain connections safely** — before a provider switch, in-flight work completes or is
+  cancelled explicitly, and no request observes two provider configurations at once.
+
+**Constraint.** Configuration versioning is additive to the existing startup-validated `Settings`
+(PD-13). No provider change is applied without passing the target's declared capability check.
+
+**Open decision:** when configuration versioning and rollback land relative to the Dashboard. See
+owner-decisions PD-3, PD-13.
 
 ### 5.9 Multi-user / multi-branch operation
 
