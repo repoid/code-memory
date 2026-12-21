@@ -320,6 +320,22 @@ behaviour, and already owns and correctly closes the client. After migration the
 only `VectorStoreBackend`, and exactly one owner closes the client. This is recorded as an implementation
 note, not an owner decision, because it preserves behaviour.
 
+**Wrapper ownership compatibility.** `QdrantDatabase`'s constructor accepts an injected client
+(`database/qdrant.py:18-20`) or constructs its own when none is supplied (`database/qdrant.py:20`), and
+both cases occur: the application injects the backend-owned client (`application.py:50-59`), while tests
+construct the wrapper without a client (`tests/test_database.py:74,89,112`). Ownership semantics are
+explicit per case:
+
+- **Injected client:** the caller retains ownership; `QdrantDatabase.close()` does not close it.
+- **Internally constructed client:** `QdrantDatabase` owns it and closes it exactly once.
+- **Application migration (Option 1):** the backend owns the injected shared client, so the wrapper is
+  non-owning and its close path never closes it.
+- **Backend shutdown:** closes the shared client exactly once.
+
+The wrapper decides ownership at construction and `close()` honours it; it is not neutralised globally,
+because a global no-op would leak an independently constructed client. In the application path the
+injected-client case applies, so exactly one object — the backend — closes the client.
+
 **Transitional ownership sequence.** The Option 1 commitment is the final architecture, and the backend
 becomes the sole owner at the beginning of the migration, not at Stage 5. The ambiguity in the verified
 current state is that two objects are authorised to close the same client: the factory-built backend
@@ -330,13 +346,16 @@ while `QdrantDatabase.close()` closes the shared client unconditionally (`databa
 makes the backend the only authorised closer from Stage 1:
 
 - **Stage 1 (ownership established).** In one change: `shutdown()` closes `vector_backend` instead of
-  `qdrant`; the wrapper is removed from the shutdown tuple; and `QdrantDatabase.close()` is neutralised
-  (no-op or ownership-aware) so that no application code path can close the backend-owned client. From
+  `qdrant`; the wrapper is removed from the shutdown tuple; and `QdrantDatabase` becomes ownership-aware
+  (§4.3 wrapper ownership compatibility), so the injected shared client is never closed by the wrapper
+  while an independently constructed client is still owned and closed exactly once by the wrapper. From
   this point the backend — which owns the client (`_owns_client = True`) — is the only object authorised
-  to close it, and `QdrantDatabase` is explicitly non-owning. Readiness and bootstrap keep using the
-  wrapper until their migration stages (Stage 2–3), but neither closes the client. The transfer is
-  explicit and testable: a test asserts shutdown closes the backend exactly once and the wrapper does not
-  close the client.
+  to close the application's client, and `QdrantDatabase` is explicitly non-owning in the application
+  path. Readiness and bootstrap keep using the wrapper until their migration stages (Stage 2–3), but
+  neither closes the client. The transfer is explicit and testable: lifecycle tests cover both wrapper
+  ownership cases — an injected-client wrapper does not close the injected client, and an internally
+  constructed wrapper closes its own client exactly once — and assert shutdown closes the backend exactly
+  once.
 - **Stages 2–4 (ownership stable).** The backend remains the sole authorised closer; `QdrantDatabase`
   remains non-owning and continues to serve operations, readiness, and bootstrap until migrated. No stage
   has two objects authorised to close the same client, and the client is not leaked: it is closed exactly
@@ -345,9 +364,11 @@ makes the backend the only authorised closer from Stage 1:
   `mcp_server._vector_clients()` returns the backend. Ownership was already established at Stage 1, so
   Stage 5 completes the removal without changing any close authority; the client is still closed exactly
   once.
-- **Invariant.** Exactly one object is authorised to close the client at every stage from Stage 1
-  onward: the backend. `QdrantDatabase` becomes non-owning before its close path can conflict, no stage
-  has two authorised closers or neither, and no stage leaks the client. Option 2 is not an alternative.
+- **Invariant.** Exactly one object is authorised to close the application's shared vector client at
+  every stage from Stage 1 onward: the backend. The wrapper is non-owning for that client before its
+  close path can conflict, and an independently constructed wrapper client is owned and closed by the
+  wrapper, so no stage has two authorised closers or neither for the application's client, and no stage
+  leaks the client. Option 2 is not an alternative.
 
 ### 4.4 Service constructor signatures
 
@@ -426,9 +447,9 @@ capability flag, not a `notes` entry, and not a configuration value. Conformance
 evidence and enforced at selection and startup:
 
 - **Evidence required before an adapter claims conformance.** An adapter may claim conformance only after
-  it passes the consistency conformance tests (§6) against a reachable backend instance and has recorded
-  integration evidence for that provider. `BackendCapabilities.notes` is descriptive only; it is never the
-  basis of a conformance claim, an authorization, or a negotiation.
+  both evidence categories below are satisfied: authoritative semantic evidence for the provider, and
+  passing empirical tests against a reachable backend instance (§6). `BackendCapabilities.notes` is
+  descriptive only; it is never the basis of a conformance claim, an authorization, or a negotiation.
 - **Provider-native guarantees are recorded separately.** A provider's native consistency options are
   recorded as provider evidence and integration notes, not as a contract capability and not through
   `notes` as an authorization mechanism. The three capability layers in `capabilities.py` (adapter-exposed
@@ -458,36 +479,63 @@ A qualification record states:
 - **Adapter implementation identity (immutable).** The distribution version is necessary but not
   sufficient: `ADAPTER_VERSION` is derived from the installed `code-memory` distribution version with a
   `0.1.0` fallback (`qdrant.py:49-58`), and a source change does not necessarily change that version, so
-  the package version alone does not prove source identity. The identity is an immutable build revision —
-  the git commit of the adapter source at build time, or an equivalent immutable revision identifier —
-  recorded in the build, with the distribution version as secondary metadata. Where a build artifact
-  digest (wheel or image digest) is available, it is recorded too. An unrecorded source change therefore
-  changes the identity and invalidates prior evidence.
-- **Development builds without a reliable immutable identity are unqualified.** A build that cannot
-  supply a trustworthy immutable revision — including development or dirty-tree builds — is treated as
-  unqualified and rejected at selection/startup; it is not defaulted to conforming and does not reuse
-  prior evidence.
+  the package version alone does not prove source identity. The primary identity is an immutable content
+  digest of the exact adapter implementation source, or of the built artifact when one is produced,
+  recorded at qualification time and reported by the adapter at runtime; no new build system or dependency
+  is introduced to produce it. The git commit of the adapter source is retained as provenance metadata,
+  and the distribution version as secondary metadata. A content digest is preferred over a repository-wide
+  commit because a repository-wide commit changes on unrelated edits — for example documentation-only
+  changes — and would unnecessarily invalidate qualification, while a source digest changes only when the
+  adapter implementation changes. Where a build artifact digest (wheel or image digest) is available, it
+  is recorded too. An unrecorded source change therefore changes the identity and invalidates prior
+  evidence.
+- **Builds without a trustworthy digest are unqualified.** A build that cannot report a trustworthy
+  content digest of its adapter source or artifact — including development or dirty-tree builds — is
+  treated as unqualified and rejected at selection/startup; it is not defaulted to conforming and does
+  not reuse prior evidence.
 - **Client package version.** The installed `qdrant-client` version (`QDRANT_CLIENT_VERSION`,
   `qdrant.py:59-60`), reported through `client_version` (`capabilities.py:78-79`).
 - **Provider server version or an explicit supported range.** The discovered Qdrant server version, or
   the bounded range of server versions the evidence covers, reported through `server_version`
   (`capabilities.py:78-79`). Today the adapter reports `server_version="unknown"` (`qdrant.py:172`)
   without discovering it; discovery is defined below.
-- **Relevant provider configuration fingerprint.** A fingerprint over the deployment's non-secret
-  configuration that affects consistency behaviour (for example collection configuration, dimensions,
-  and distance). Secrets are excluded: no API keys, credentials, or raw connection strings enter the
-  fingerprint.
-- The consistency integration-test results (§6) that passed against a reachable backend instance,
-  including the bounded observation window used.
+- **Relevant provider configuration fingerprint.** A fingerprint over every non-secret deployment
+  configuration value that can materially affect the qualified visibility semantics. Depending on
+  provider architecture this includes replication factor, read and write consistency settings, quorum
+  settings, shard or partition configuration, collection configuration (for example dimensions and
+  distance), and other provider-specific consistency-relevant settings. Only values that can affect the
+  qualification claim are included; deployment settings that cannot affect visibility semantics are
+  excluded. Secrets never enter the fingerprint: no API keys, credentials, passwords, tokens, or raw
+  connection strings. Any change to a fingerprint-relevant value invalidates the record: the adapter is
+  unqualified against the new configuration until requalified against it; a change outside the
+  fingerprint does not invalidate qualification.
 - Evidence provenance and maintenance: when the evidence was produced, by which test run, and which
   maintainer owns it, so a claim can be traced and expired.
 
+**Two independent evidence categories — both required.** Qualification requires both of the following;
+one without the other is insufficient, and a provider must satisfy both before it is accepted:
+
+- **A. Semantic evidence.** Authoritative provider documentation or implementation-level evidence
+  establishing eventual visibility for acknowledged upserts and deletes. The evidence must apply to the
+  qualified provider version range and the relevant configuration, and the record identifies the source,
+  its version, and the applicable semantics. If the provider cannot establish the required semantics, it
+  is unqualified. Guarantees are not invented, and a successful test run does not establish the
+  provider's underlying visibility semantics.
+- **B. Empirical evidence.** Passing upsert-visibility and delete-visibility integration tests (§6) that
+  use the corrected pre-delete visibility sequence, recorded with the provider version, client version,
+  adapter implementation identity, configuration fingerprint, and the bounded observation window used.
+  Passing tests alone are empirical evidence within the bound; they are never presented as proof of
+  unbounded eventual consistency.
+
 Qualification is re-established whenever it becomes stale: a change to the adapter implementation
-identity, the client package version, the supported provider version range, or the configuration
-fingerprint invalidates the prior record, and the adapter is unqualified until requalified. Stale
-evidence is never reused across identities. Because the immutable identity tracks the source revision
-rather than only the distribution version, an unrecorded source change cannot leave the identity
-unchanged and silently reuse old evidence.
+identity, the client package version, the supported provider version range, the configuration
+fingerprint, or the semantic evidence invalidates the prior record, and the adapter is unqualified
+until requalified against the changed condition. Because the fingerprint covers every
+consistency-relevant configuration value, any configuration change that alters the fingerprint
+invalidates qualification; changes outside the fingerprint do not. Stale evidence is never reused across
+identities. Because the immutable identity tracks a digest of the adapter source rather than a
+repository-wide commit or only the distribution version, an unrecorded adapter source change cannot leave
+the identity unchanged and silently reuse old evidence.
 
 **Runtime eligibility — how the factory enforces it.** Eligibility is checked against a versioned
 internal qualification registry: plain repository data inside the `backends` package (a versioned records
@@ -568,10 +616,10 @@ lifecycle decision (§4.3) is the gate for Stage 1.
   (`backends/qdrant.py`) by mapping the opaque cursor to the Qdrant offset.
 - Document the mandatory consistency guarantee (§4.6) in the `VectorStoreBackend` contract docstring; no
   new capability and no new setting is added.
-- Add the internal qualification registry, the immutable adapter implementation identity, and the split
-  eligibility check (§4.6): a versioned records table keyed by backend name, adapter immutable revision,
-  client package version, provider server version or supported range, and configuration fingerprint;
-  synchronous factory checks reject identity and capability failures, and an asynchronous
+- Add the internal qualification registry, the immutable adapter implementation identity (source digest),
+  and the split eligibility check (§4.6): a versioned records table keyed by backend name, adapter source
+  digest, client package version, provider server version or supported range, and configuration
+  fingerprint; synchronous factory checks reject identity and capability failures, and an asynchronous
   initialization/validation stage discovers the provider server version and rejects unknown or
   out-of-range versions via `ConfigError`/`CapabilityError`/`BackendUnavailable`. No user-facing
   consistency flag and no new dependency.
@@ -587,12 +635,16 @@ lifecycle decision (§4.3) is the gate for Stage 1.
   (Stage 5). No second lifecycle owner is retained.
 - **Establish sole ownership in this stage (§4.3 transitional sequence).** In one change: `shutdown()`
   closes `vector_backend` instead of `qdrant`, the wrapper is removed from the shutdown tuple, and
-  `QdrantDatabase.close()` is neutralised (no-op or ownership-aware) so that no application code path can
-  close the backend-owned client. From this point the backend — which owns the client
-  (`_owns_client = True`) — is the only object authorised to close it, and `QdrantDatabase` is
-  explicitly non-owning. Readiness and bootstrap keep using the wrapper until their migration stages. A
-  test asserts shutdown closes the backend exactly once and the wrapper does not close the client. No
-  later stage re-transfers ownership; Stage 5 only removes the wrapper.
+  `QdrantDatabase` becomes ownership-aware (§4.3 wrapper ownership compatibility): an injected client is
+  retained by the caller and never closed by the wrapper, while an internally constructed client is owned
+  and closed exactly once by the wrapper. The application passes the backend-owned client, so the wrapper
+  is non-owning in the application path and no application code path can close the backend-owned client.
+  From this point the backend — which owns the client (`_owns_client = True`) — is the only object
+  authorised to close the application's client, and `QdrantDatabase` is explicitly non-owning. Readiness
+  and bootstrap keep using the wrapper until their migration stages. Lifecycle tests cover both wrapper
+  ownership cases — an injected-client wrapper does not close the injected client, and an internally
+  constructed wrapper closes its own client exactly once — and assert shutdown closes the backend exactly
+  once. No later stage re-transfers ownership; Stage 5 only removes the wrapper.
 - Add conformance tests for `scroll()` (§6).
 
 This establishes the final contract surface and the lifecycle direction before any service is migrated.
@@ -734,7 +786,7 @@ No new test framework or dependency is introduced. Tests use the existing pytest
 | 1 | Cursor portability for `scroll()` | The opaque cursor must translate across providers without leaking Qdrant offsets. Design recorded (§4.2); concrete mapping per provider deferred to that provider's adapter. |
 | 2 | Filter OR / NOT not representable | `Filter` is a conjunction only. Scope isolation does not need OR/NOT today. Extend only if a consumer requires it; do not pre-build. |
 | 3 | Duplicate type reconciliation | `VectorRecord` and `CollectionConfigError` each exist twice. Choosing the contract type as canonical may break an import; verify at Stage 1. |
-| 4 | Lifecycle double-close | The verified current state lets two objects close the same client: the backend is constructed owning it (`_owns_client = True`) and its `close()` would close it, while `QdrantDatabase.close()` closes unconditionally and `shutdown()` invokes only the wrapper. §4.3 resolves this: Option 1 with ownership established at Stage 1 — the backend becomes the sole authorised closer, `QdrantDatabase` is neutralised to non-owning in the same change, and shutdown closes the backend exactly once. No stage has two authorised closers or a leak. The choice is an implementation note. |
+| 4 | Lifecycle double-close | The verified current state lets two objects close the same client: the backend is constructed owning it (`_owns_client = True`) and its `close()` would close it, while `QdrantDatabase.close()` closes unconditionally and `shutdown()` invokes only the wrapper. §4.3 resolves this: Option 1 with ownership established at Stage 1 — the backend becomes the sole authorised closer for the application's client, and `QdrantDatabase` becomes ownership-aware in the same change (injected client: the caller retains ownership; internally constructed client: the wrapper owns it and closes it exactly once), so no application path closes the backend-owned client and no independently constructed client leaks. No stage has two authorised closers or a leak. The choice is an implementation note. |
 | 5 | Reconciler is unwired | `reconcile_interval_seconds = 0`; the reconciler is superseded at Incremental Stage 1 (PD-6). Stage 4 migrates non-destructive scanning and reporting only and defers destructive deletion to the approved §7.6 Rust Core reconciler; it has no runtime effect until wired. Wiring is a separate decision. |
 | 6 | `AgentMemoryService` not exposed via MCP | `memory/service.py` is implemented but not wired into `mcp_server.py`. Migrating its constructor is safe but unobservable until exposed. |
 | 7 | Consistency/visibility assumptions | The contract is silent on consistency today; §4.6 proposes a mandatory conformance requirement (eventual visibility in both directions; no read-after-write requirement). A backend that cannot satisfy it is non-conforming and must be rejected explicitly at selection/startup, not silently downgraded. The live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
@@ -753,8 +805,11 @@ The migration is complete when all of the following hold:
 2. The contract exposes `scroll()` and the Qdrant adapter implements it with conformance tests passing.
 3. The mandatory consistency semantics (§4.6) are verified: conformance tests exercise both upsert and
    delete visibility within a bounded observation window, the delete-visibility test proves pre-delete
-   visibility (§6), and the adapter is qualified by an immutable implementation identity and a discovered
-   provider server version; unqualified, stale, or unknown adapters are rejected at
+   visibility (§6), and qualification requires both evidence categories — semantic evidence (authoritative
+   provider documentation or implementation-level evidence establishing eventual visibility for the
+   qualified provider version range and configuration) and empirical evidence (passing visibility tests
+   recorded with provider version, client version, adapter implementation identity, configuration
+   fingerprint, and bounded observation window); unqualified, stale, or unknown adapters are rejected at
    selection/startup via the qualification registry (`CapabilityError`/`ConfigError`/`BackendUnavailable`)
    rather than silently accepted. Finite tests are recorded as evidence within the bound, not as proof of
    the unbounded guarantee.
@@ -762,10 +817,12 @@ The migration is complete when all of the following hold:
    with behaviour unchanged; the `QdrantReconciler` accepts the backend and performs non-destructive
    scanning and reporting only, with no deletes.
 5. Client lifecycle follows §4.3 Option 1: `VectorStoreBackend` is the sole vector client owner and the
-   only object authorised to close the client from Stage 1 onward; application readiness uses the
-   backend; collection bootstrap uses `ensure_collection()`; `QdrantDatabase` is non-owning and its
-   `close()` cannot close the shared client; shutdown closes the backend exactly once; and no stage has
-   two authorised closers, a double-close, or a leak.
+   only object authorised to close the application's client from Stage 1 onward; application readiness
+   uses the backend; collection bootstrap uses `ensure_collection()`; `QdrantDatabase` is non-owning in
+   the application path and its `close()` cannot close the shared client, while an independently
+   constructed wrapper client is owned by the wrapper and closed exactly once — lifecycle tests cover
+   both ownership cases; shutdown closes the backend exactly once; and no stage has two authorised
+   closers, a double-close, or a leak.
 6. PG-first write ordering, PG hydration and isolation re-check, retry and failed-sync semantics, and all
    MCP tool contracts are unchanged. The §7.6 deletion rule is unchanged and is not introduced into or
    enforced by the Python path by this migration; destructive reconciliation remains deferred to the
