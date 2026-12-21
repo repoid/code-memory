@@ -1,13 +1,19 @@
 # Code Memory — Vector Backend Compatibility and Tuning Architecture
 
-**Status.** Proposed architecture description. Compatibility contract and tuning profiles are
-partially implemented in Python (see §8); tuning profiles, native-tuned mode, and the Rust Core are
-proposed only.
+**Status.** Proposed architecture description. The compatibility contract, capability model, Qdrant
+adapter, backend factory, and both configuration modes are implemented in Python (see §8). Capability
+descriptors now separate adapter-exposed capabilities from provider-native features and report the
+adapter, client, and server versions distinctly. Native-tuned mode is selected and validated but
+applies only a benchmarked mapping; with no implemented mapping it fails clearly rather than silently
+doing nothing. Non-Qdrant adapters and the Rust Core are proposed only.
 
 **Date.** 2026-12-21.
 
-**Baseline.** `main` @ `bbd3396` (clean tree). The baseline previously cited as `1ddb116` in
-`platform-evolution-plan.md` was superseded by `db1cd64` and `bbd3396`, both documentation-only.
+**Baseline.** `main` @ `d8ea78e` (clean tree). The baseline previously cited as `bbd3396` was
+superseded by `7df73fc` (vector-backend abstraction and tuning profiles), `5a15a0c`
+(retrieval-efficiency and token-optimization documentation), and `d8ea78e` (backend capability and
+tuning hardening); the `1ddb116` baseline cited in `platform-evolution-plan.md` was superseded by
+`db1cd64` and `bbd3396`, both documentation-only.
 
 **Source documents.**
 `multi-backend-vector-storage-assessment.md` (Proposed, not an ADR),
@@ -184,6 +190,11 @@ Capability descriptors are versioned with the contract, not with the backend. A 
 newer contract version; a deployment pins the contract version it was validated against. Capability
 drift across a backend upgrade is detected by re-validation, not assumed.
 
+A reported version is never ambiguous about what it identifies. The adapter reports the Code Memory
+adapter implementation version (`version`), the installed client package version (`client_version`),
+and the server version (`server_version`, unknown until a connection is made), so a consumer can
+distinguish the adapter, the client library, and the deployed provider.
+
 ---
 
 ## 5. Tuning profiles
@@ -239,6 +250,9 @@ described as "measured" until §H.4 has actually run on recorded hardware.
   does not change observable behaviour beyond the backend's own visibility model.
 - `native_tuned` is opt-in. Settings validated under `compatibility` are re-validated when the mode
   changes, because the allowed surface differs.
+- `native_tuned` applies only a benchmarked per-provider mapping for the selected profile. When the
+  backend has no implemented mapping for that profile, startup fails clearly instead of silently
+  doing nothing; it never falls back to `compatibility` on its own.
 - Mode is **deployment-scoped**, not request-scoped. Settings affect index build and query cost,
   which are not request attributes.
 - Migration between modes is an explicit operator action, not an automatic fallback.
@@ -329,18 +343,32 @@ until the Rust Core owner decision (PD-1) and its phase are approved. Benchmark 
 | Item | Status | Location |
 | --- | --- | --- |
 | Provider-independent vector-backend contract | **Implemented** | `backends/base.py` |
-| Capability model (`capabilities()`, `CapabilityError`) | **Implemented** | `backends/capabilities.py`, `backends/errors.py`, `backends/base.py` |
+| Capability model with adapter-exposed vs provider-native split and version provenance | **Implemented** | `backends/capabilities.py`, `backends/errors.py`, `backends/base.py` |
 | Qdrant adapter behind the contract | **Implemented** | `backends/qdrant.py` |
+| Client ownership: a wrapped client is not closed by the backend | **Implemented** | `backends/qdrant.py` |
 | Backend factory and `VECTOR_BACKEND` selection | **Implemented** | `backends/factory.py`, `config/settings.py` |
-| Compatibility mode (default) | **Implemented** | `config/settings.py`, `backends/tuning.py` |
-| Native-tuned mode with validated profile selection | **Implemented** | `config/settings.py`, `backends/tuning.py` |
+| Compatibility mode (default); reports that tuning was not applied | **Implemented** | `config/settings.py`, `backends/tuning.py`, `backends/factory.py` |
+| Native-tuned mode: validated selection and startup report | **Implemented** | `config/settings.py`, `backends/tuning.py`, `backends/factory.py` |
+| Native-tuned benchmark mapping application | **Mechanism implemented; no mapping yet** — fails clearly until a profile is benchmarked | `backends/tuning.py`, `backends/factory.py`, `backends/qdrant.py` |
 | Vector backend configuration fields (`VECTOR_BACKEND`, `VECTOR_CONFIG_MODE`, `VECTOR_TUNING_PROFILE`) | **Implemented** | `config/settings.py` |
-| Contract conformance and configuration tests | **Implemented** | `tests/test_backends.py` (30 tests) |
+| Contract conformance and configuration tests | **Implemented** | `tests/test_backends.py` (49 tests) |
 
 Behaviour preserved by the slice: unchanged collection names, unchanged UUIDv7 point ids, unchanged
 payload fields and filtering, unchanged 1024-dim Cosine pinning, unchanged PG-first write ordering,
 unchanged PG hydration and isolation checks, unchanged error and retry semantics, unchanged MCP tool
 contracts.
+
+### 8.1.1 Implementation layers and exposure
+
+The items above sit at different maturity levels and must not be conflated:
+
+| Layer | Status | Detail |
+| --- | --- | --- |
+| Contract groundwork (portable `VectorStoreBackend`, capabilities, errors, tuning) | **Implemented** | `backends/base.py`, `capabilities.py`, `errors.py`, `tuning.py` |
+| Qdrant adapter behind the contract | **Implemented** | `backends/qdrant.py` |
+| Features exposed by the adapter through the contract | **Dense search, metadata filtering, CRUD, get-by-ids-with-vectors, batch** | Optional capabilities (hybrid search, sparse vectors, full-text search, quantization, partial update, advanced ranking, distributed search, replication) are provider-native but **not exposed**; they are reported in `native_capabilities` and are not negotiable through the contract |
+| Features used by the live application path | **Not via the contract** | The live path (`application.py`, `database/qdrant.py`, `mcp_server.py`, `retrieval/search.py`) holds and queries `AsyncQdrantClient` / `QdrantDatabase` directly; `VectorStoreBackend.search` and `upsert` are implemented but not yet on the live query path |
+| Provider-independent execution-path migration | **Proposed / future** | Routing the live application path through `VectorStoreBackend` so behaviour is provider-independent; not started |
 
 ### 8.2 Proposed, not implemented
 

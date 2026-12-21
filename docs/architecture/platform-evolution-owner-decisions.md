@@ -7,7 +7,8 @@ each decision can be approved, deferred, or rejected independently.
 
 Conventions:
 - **Current state** — verified repo fact (git `main` @ `bbd3396`, 2026-12-21; the `1ddb116`
-  baseline referenced in earlier revisions is superseded by `db1cd64` and `bbd3396`).
+  baseline referenced in earlier revisions is superseded by `db1cd64` and `bbd3396`; the vector-backend
+  abstraction was subsequently introduced in `7df73fc` and hardened in `d8ea78e`).
 - **Options** — mutually exclusive choices.
 - **Recommendation** — the author's suggestion, not an approval.
 - **Consequences** — what follows from each option.

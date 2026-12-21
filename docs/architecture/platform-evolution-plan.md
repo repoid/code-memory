@@ -44,7 +44,9 @@ the owner-decisions document, never silently resolved.
 
 Facts below were verified against the repository on 2026-12-21 (git `main` @ `bbd3396`, clean tree;
 the earlier baseline `1ddb116` cited here was superseded by `db1cd64` and `bbd3396`, both of which
-are documentation-only commits that add no runtime behaviour).
+are documentation-only commits that add no runtime behaviour). The vector-backend abstraction was
+subsequently introduced in `7df73fc` and hardened in `d8ea78e`, both of which add runtime behaviour;
+see vector-backend-compatibility-and-tuning.md §8.
 
 ### 2.1 Services
 

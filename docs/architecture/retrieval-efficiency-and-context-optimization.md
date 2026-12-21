@@ -2,8 +2,8 @@
 
 **Status:** Design proposal — documentation only. No implementation, no runtime changes.
 **Date:** 2026-12-21
-**Baseline:** git `main` @ `bbd3396b496153b74129cea8ae82e70632077e71` (verified 2026-12-21;
-`origin/main` equals HEAD; working tree carries the prior uncommitted vector-backend slice, preserved).
+**Baseline:** git `main` @ `d8ea78e` (verified 2026-12-21; the prior uncommitted vector-backend slice
+is now committed — `7df73fc` introduced it and `d8ea78e` hardened it; working tree clean).
 **Companions:**
 - [platform-evolution-plan.md](platform-evolution-plan.md)
 - [platform-evolution-owner-decisions.md](platform-evolution-owner-decisions.md)
@@ -25,9 +25,9 @@ Paths are relative to `services/code-memory/` unless stated.
 
 ### Baseline and test-count resolution
 
-- Git: `main` @ `bbd3396`, `origin/main` identical, clean HEAD, no stashes. The working tree holds the
-  prior uncommitted slice (`backends/`, `QdrantBackend` extraction, config groundwork,
-  `tests/test_backends.py`, and doc edits); it is preserved and untouched here.
+- Git: `main` @ `d8ea78e`, clean HEAD, no stashes. The prior slice (`backends/`, `QdrantBackend`
+  extraction, config groundwork, `tests/test_backends.py`) is now committed as `7df73fc` and hardened
+  in `d8ea78e`; it is preserved and untouched here.
 - **Test-count discrepancy resolved.** The prior report cited "418 collected versus 186 passed +
   262 skipped". Re-running the suite: `uv run pytest --collect-only` collects **448** tests;
   `uv run pytest -q` reports **186 passed, 262 skipped** (186 + 262 = 448). The 30-test delta is
@@ -87,7 +87,7 @@ instead of the raw driver client. That migration is future work, not a present f
 | File/module summaries | **Absent** |
 | Tokenizer adapters / token budget | **Absent** |
 | Context Assembly Engine | **Absent** |
-| Vector-backend contract + Qdrant extraction | **Partial** (uncommitted prior slice) |
+| Vector-backend contract + Qdrant extraction | **Partial** (committed; not yet on the live query path) |
 
 ### Binding constraints preserved by this document
 
