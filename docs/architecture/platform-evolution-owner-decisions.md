@@ -4,6 +4,9 @@
 **Deferred**; all other decisions are **Proposed**. This document is individually answerable; each
 decision can be approved, deferred, or rejected independently.
 **Date:** 2026-12-21
+**Revision 2 (2026-12-21):** baseline `611c3a6e9cb22aac6f7e15bf5e0e599414582b3f`. Architecture-correction
+pass. Clarification notes added under PD-6, PD-26, and PD-29; **no decision status changed** — PD-6
+remains Deferred and PD-26/PD-27/PD-29 remain Approved. Documentation-only.
 **Companion:** [platform-evolution-plan.md](platform-evolution-plan.md).
 **Architecture:** [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
 consolidates the approved service, transport, reactive, and UI decisions into one canonical document.
@@ -183,6 +186,19 @@ reconciler (§7.6). It is the lowest-risk unblock.
 **Owner decision (2026-12-21).** Deferred. Incremental-indexing Stage 0 execution and its migration
 are deferred; the design remains as recorded. (Supersedes the recommendation of A.) PD-1 was
 approved independently of this deferral.
+
+**Clarification (2026-12-21, revision 2).** The Stage 0 dependency is **capability-level**, not a single
+broad phase gate. Stage 0 is **not required** by the shared Rust application layer, REST/JSON/OpenAPI
+contract hardening, the gRPC/Tonic transport, cross-transport conformance, the Dashboard implementation
+(including the multi-Core registry), or a basic durable asynchronous job architecture. Stage 0 **is
+required** by active-snapshot selection and by Stage 0 reconciliation and activation. A new durable
+job/event schema requires its own migration authorization under ADR-006, distinct from the Stage 0
+migration. SSE and gRPC streaming depend on whichever durable event/job capabilities are selected, not
+on Stage 0. Destructive reconciliation is governed by the exact approved §7.6 three-condition rule plus
+the relevant implementation authorization. See
+[platform-evolution-plan.md](platform-evolution-plan.md) §5.4 and
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§14.3. This clarifies PD-6; **its status remains Deferred** and no authorization is added.
 
 ---
 
@@ -775,6 +791,14 @@ logic. Interacts with PD-1 (Rust Core) and PD-14 (contract parity). Gated behind
 **Owner decision (2026-12-21).** Approved — Option A. Recorded with exact wording above. This decision
 authorizes the architecture only; implementation stages remain separately gated.
 
+**Clarification (2026-12-21, revision 2).** The canonical application contracts are the source of truth.
+OpenAPI describes the REST **wire** contract and Protobuf definitions describe the gRPC **wire**
+contract; neither is independently authoritative for application business semantics. REST DTOs and
+Protobuf messages are transport representations, not canonical domain or application models. OpenAPI may
+be generated from the REST transport definitions or maintained explicitly. See
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§7.1. This clarifies PD-26; it does not change its approved content or status.
+
 ---
 
 ## PD-27 — Shared application layer and transport independence
@@ -937,6 +961,18 @@ and the earlier Dioxus direction. Gated behind P1.
 **Owner decision (2026-12-21).** Approved — Option A. Recorded with exact wording above. This
 supersedes the earlier direction recorded without a PD entry, which remains accurate as far as it went
 but is now the formal PD-29.
+
+**Clarification (2026-12-21, revision 2).** PD-29 approves the **framework** choice; it does not define
+the communication boundaries. The Dashboard has **three independent boundaries**, specified in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§10.2: (1) Dashboard UI ⇄ Dashboard server, using Dioxus Fullstack for UI-specific interactions, where
+server functions are an implementation mechanism rather than the sole definition of capabilities;
+(2) External clients ⇄ Dashboard, framework-independent REST/JSON and gRPC/Protobuf, consumable without
+Dioxus; (3) Dashboard backend ⇄ Core services, REST/JSON and gRPC/Protobuf via service interfaces, with
+no direct Core PostgreSQL or vector-collection access. Leptos may consume the Dashboard's REST/JSON as
+an external web client; this does not introduce Leptos into the Dashboard application and does not
+require the Dioxus UI to use REST where Dioxus Fullstack is more suitable. See §10.5 for the ten
+mandatory boundary rules. This clarifies PD-29; it does not change its approved content or status.
 
 ---
 

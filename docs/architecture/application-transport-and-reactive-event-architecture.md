@@ -8,12 +8,20 @@ runtime behaviour changed as part of producing it.
 **Baseline verified at authoring time:** git `main` @ `cbd9dc0e68beddf012fbf4fe144e4ff4549ea5f1`,
 clean tree, no untracked files, `HEAD == origin/main`.
 
+**Revision 2 (2026-12-21):** architecture-correction pass. Baseline `611c3a6e9cb22aac6f7e15bf5e0e599414582b3f`.
+Clarifies the canonical application contract and the roles of OpenAPI and Protobuf (§5.1, §7.1, §7.1.1,
+§7.1.2); separates the three Dashboard communication boundaries and records the mandatory boundary
+rules (§10.2–§10.7); replaces the broad Incremental Stage 0 dependency with capability-level precision
+(§14.3); and records event coalescing and retention as an **unresolved** design question (§6.6). No
+owner-decision status changed; PD-6 remains **Deferred**. Documentation-only.
+
 **Companions:**
 - [platform-evolution-plan.md](platform-evolution-plan.md) — target architecture and phases.
 - [platform-evolution-owner-decisions.md](platform-evolution-owner-decisions.md) — decision register.
 - [rust-core-stage-c-notes.md](rust-core-stage-c-notes.md) — Stage C implementation facts.
 - [provider-independent-execution-path-plan.md](provider-independent-execution-path-plan.md) — vector contract.
 - [incremental-indexing-plan.md](incremental-indexing-plan.md) — OD register and §7.6 deletion rule.
+- [retrieval-efficiency-and-context-optimization.md](retrieval-efficiency-and-context-optimization.md) — retrieval controls.
 
 ---
 
@@ -200,7 +208,9 @@ active-snapshot activation, and destructive reconciliation are **not** authorize
 ```
 
 The Dashboard is a **control plane**, not a proxy for agent traffic. It is independently deployable
-and does not require a Core instance to start or serve its operator interface.
+and does not require a Core instance to start or serve its operator interface. This diagram is
+logical; the three independent Dashboard communication boundaries are specified in §10.2, and the
+canonical application contracts behind the REST and gRPC edges are specified in §7.1.
 
 ---
 
@@ -239,7 +249,7 @@ Both transports must share:
 
 - domain validation and authorization rules (enforced in the application layer, §9.4);
 - cancellation semantics (§8.5);
-- error semantics and the application error taxonomy (§7.8);
+- error semantics and the application error taxonomy (§7.3);
 - the same application event definitions (§6.1).
 
 ---
@@ -248,9 +258,11 @@ Both transports must share:
 
 ### 5.1 Contract
 
-REST is the browser-friendly interface. It is specified by an **OpenAPI** document generated from
-annotated handler types, and served as the authoritative contract. JSON payloads only — no Protobuf
-transcoding requirement for REST consumers.
+REST is the browser-friendly interface. It is specified by an **OpenAPI** document, which may be
+generated from the REST transport definitions or maintained as an explicit hand-written transport
+contract. OpenAPI describes the **REST wire contract**; it is **not** independently authoritative for
+application behaviour (§7.1). JSON payloads only — no Protobuf transcoding requirement for REST
+consumers.
 
 ### 5.2 Versioning and compatibility
 
@@ -273,7 +285,7 @@ work item.
 
 ### 5.5 Health
 
-`/health/live` and `/health/ready` remain distinct (§11.6). Health responses must not expose provider
+`/health/live` and `/health/ready` remain distinct (§12.9). Health responses must not expose provider
 credentials, keys, or internal secrets (§9.5).
 
 ---
@@ -380,18 +392,113 @@ event messages; support resumption after disconnect.
 **Exactly-once is not claimed.** No proven mechanism exists today. At-least-once plus
 `(job_id, sequence)` deduplication is the selected design.
 
+### 6.6 Unresolved design question — event coalescing and retention
+
+**Not decided.** The following is recorded as an open question, not a policy. It does **not** weaken the
+selected at-least-once delivery plus `(job_id, sequence)` deduplication design (§6.5).
+
+The open question is whether some event classes may be **coalesced**, and which events must be
+**durably preserved**.
+
+**Candidate event classes:**
+
+- **Events that must be durably preserved** — job state transitions; creation and acceptance; terminal
+  success, failure, and cancellation; important recovery and reconciliation decisions; any event needed
+  to reconstruct durable state or to audit execution.
+- **Events that may be coalescible** — frequent progress percentage updates; repeated worker activity
+  updates; high-frequency telemetry; reconstructable or superseded intermediate metrics.
+
+**Open sub-questions:**
+
+1. Which event types must be durably preserved?
+2. Which event types may be coalesced?
+3. Is coalescing applied **before** or **after** persistence?
+4. Can clients detect that a progress update was skipped?
+5. How do sequence numbers behave under coalescing?
+6. What is replay behaviour across retained and expired events?
+7. Are terminal events always durable and replayable?
+8. How does retention affect historical job observability?
+
+**Explicitly not decided here:** the final retention and coalescing policy. Any decision must preserve
+the §6.5 guarantees — per-job strictly increasing sequence numbers, expected duplicate delivery with
+`(job_id, sequence)` deduplication, and explicit notification when a replaying client's cursor falls
+behind retention.
+
 ---
 
 ## 7. API contract architecture
 
-### 7.1 Two specifications, one contract
+### 7.1 Canonical application contracts and transport specifications
 
-- **OpenAPI** for REST/JSON.
-- **Protobuf service definitions** for gRPC.
+The **canonical application contracts** are the source of truth. OpenAPI and Protobuf describe their
+respective transport representations and are **projections** of the canonical contract, not
+independent contracts.
 
-Both map to the **same** application commands, queries, events, and results. There are **not** two
-independently maintained business contracts: the application contract is the source of truth, and
-each transport specification is a projection of it.
+```text
+         Canonical Application Contracts
+                       |
+          Shared Behavioral Semantics
+                       |
+              Application Layer
+                       |
+             Commands / Queries
+              Results / Events
+                       |
+              +--------+--------+
+              |                 |
+         REST Adapter      gRPC Adapter
+              |                 |
+         REST DTOs          Protobuf DTOs
+              |                 |
+          OpenAPI             .proto
+```
+
+The canonical application contracts and the shared behavioral specification define **what the system
+does**. OpenAPI defines the **REST wire representation**. Protobuf definitions define the **gRPC wire
+representation**.
+
+Neither transport specification is authoritative for business semantics:
+
+- **OpenAPI** is authoritative for the REST wire contract. It is not independently authoritative for
+  application behaviour.
+- **`.proto`** is authoritative for gRPC wire compatibility. It is not authoritative for application
+  business semantics.
+
+Both transports map to the **same** application commands, queries, events, and results. There are **not**
+two independently maintained business contracts.
+
+### 7.1.1 Mandatory contract rules
+
+1. **REST DTOs must not become the canonical domain or application model.** They are transport
+   representations mapped into shared application commands, queries, results, and events.
+2. **Protobuf message definitions must not become the canonical domain or application model.** Same rule
+   as REST DTOs.
+3. **Both adapters map transport-specific representations into shared application types.** REST DTOs and
+   Protobuf DTOs convert to and from the canonical commands, queries, results, and events.
+4. **OpenAPI accurately describes the REST wire contract.** It must not overstate authority over
+   application behaviour.
+5. **Protobuf definitions accurately describe the gRPC wire contract.** Same as rule 4 for gRPC.
+6. **Both transports preserve equivalent application semantics.** Identical validation, authorization,
+   cancellation, and error behaviour.
+7. **Transport-specific representations may differ where appropriate.** Idioms differ; semantics do not.
+8. **No duplicated business logic.** One implementation behind both adapters (PD-27).
+9. **Contract changes are reviewed for their impact on both transports.** A change to the canonical
+   contract must be assessed against REST and gRPC together, not per transport.
+10. **Generated specifications and clients must be traceable to their canonical source definitions.**
+    Any generated OpenAPI document or generated Protobuf client must record the canonical contract
+    revision it derives from, so drift is detectable.
+
+### 7.1.2 Contract conformance approach (recommended)
+
+Verify both transports against shared application behaviour rather than against each other's wire
+format. Shared conformance fixtures define expected outcomes once; each transport adapter is tested
+against the same fixtures, and the generated specifications are validated against their canonical
+definitions. See §13.
+
+**No new schema language or mandatory code-generation framework** is introduced without evidence that
+existing Rust and Python technologies cannot satisfy the requirement. No dependency or generator is
+added by this task; the existing Rust and Python stacks remain the candidate implementations until
+evidence says otherwise.
 
 ### 7.2 Contract rules
 
@@ -567,7 +674,7 @@ Authentication is **not implemented** by this task.
 
 ---
 
-## 10. Dashboard framework policy (PD-29)
+## 10. Dashboard framework policy and communication boundaries (PD-29)
 
 ### 10.1 Invariants
 
@@ -580,7 +687,39 @@ The Dashboard remains:
 - a **control plane**, not a proxy for agent traffic;
 - unable to write directly to Core-owned PostgreSQL tables.
 
-### 10.2 Dashboard backend requirements
+Its backend is a framework-independent application layer (PD-27). The Dashboard is **not** a
+mandatory path between agents and Cores: agent traffic reaches Cores directly.
+
+### 10.2 The three distinct boundaries
+
+There are **three** communication boundaries in the Dashboard architecture. They are independent of each
+other, and conflating any two of them produces the same mistake — treating one transport as the only
+definition of a capability.
+
+#### Boundary 1 — Dashboard UI ⇄ Dashboard server
+
+- **Dioxus Fullstack** is used for UI-specific server interactions.
+- **Dioxus server functions are an implementation mechanism, not the sole definition of Dashboard
+  capabilities.** Every capability reachable through a server function is also reachable through the
+  public interfaces in Boundary 2.
+- Server functions do not bypass authorization or validation (§10.5 rule 6).
+
+#### Boundary 2 — External clients ⇄ Dashboard
+
+- **Framework-independent REST/JSON and gRPC/Protobuf**, including appropriate streaming.
+- Consumable **without Dioxus**.
+- A **Leptos client, or any other HTTP/gRPC client, must not require Dioxus server-function
+  compatibility.** External clients depend on the published wire contracts (§7.1), never on the UI
+  framework's internal call mechanism.
+
+#### Boundary 3 — Dashboard backend ⇄ Core services
+
+- **REST/JSON and gRPC/Protobuf**, with appropriate streaming for long-running operations.
+- The Dashboard consumes Core capabilities through **service interfaces** only.
+- **No direct Core PostgreSQL table or vector-collection access.** The Dashboard does not open the Core
+  database, does not issue Qdrant queries, and does not depend on Core schema details.
+
+### 10.3 Dashboard backend requirements
 
 Its Rust backend must have:
 
@@ -597,17 +736,100 @@ Its Rust backend must have:
 **Dioxus server functions must not become the sole service API.** REST JSON and gRPC Protobuf remain
 available as explicit service interfaces.
 
-### 10.3 Core consumption
+### 10.4 Logical boundary diagram
 
-The Dashboard consumes Core REST and gRPC APIs through clients that share the same
-domain/application semantics. The Dashboard itself must not require a Core instance to start or serve
-its operator interface — it starts, degrades, and reports Core unavailability rather than failing.
+```text
+                            Dashboard UI
+                        (Dioxus Fullstack)
+                                |
+                   Dioxus server functions
+                   (Boundary 1 — UI-specific)
+                                |
+                        Dashboard Application
+            (framework-independent application layer)
+                                |
+              +-----------------+-----------------+
+              |                                   |
+       REST Adapter                         gRPC Adapter
+       (Dashboard REST/JSON)             (Dashboard gRPC/Protobuf)
+              |                                   |
+   Boundary 2 — external clients          Boundary 2 — external clients
+   (Leptos, any HTTP client)              (any gRPC client;
+                                            consumable without Dioxus)
 
-### 10.4 Framework discipline
+        The same application services are reached through both
+        adapters, so a capability exposed by a Dioxus server
+        function is also exposed through REST and gRPC.
+                                |
+              +-----------------+-----------------+
+              |                                   |
+        Core REST Client                     Core gRPC Client
+              |                                   |
+              +-----------------+-----------------+
+                                |
+                          Core Registry
+                                |
+              +-----------------+-----------------+
+              |                 |                 |
+        Python Core        Rust Core        Other Cores
+
+        Boundary 3 — service interfaces only; no direct Core
+        PostgreSQL table or vector-collection access.
+```
+
+Boundary 1 (Dashboard UI ⇄ Dashboard server) and Boundary 2 (external clients ⇄ Dashboard) are the
+**upper** half of the diagram; Boundary 3 (Dashboard backend ⇄ Core services) is the **lower** half.
+Both adapters in each half reach the **same** Dashboard application services.
+
+This diagram is **logical**. It does **not** mandate that every UI interaction traverse an external
+REST endpoint. UI-specific interactions may use Dioxus server functions; the requirement is that the
+capability itself is also exposed through the framework-independent interfaces so external clients are
+not dependent on the UI framework.
+
+The diagram also shows that agent traffic does not pass through this path at all: agents reach Cores
+directly, and the Dashboard is a control plane rather than a proxy (§10.1, §10.5 rule 9).
+
+### 10.5 Mandatory boundary rules
+
+1. **Dioxus is strictly required for the Dashboard UI.** Leptos, React, Vue, and other UI frameworks are
+   not substitutes for the Dashboard UI (PD-29).
+2. **Dioxus Fullstack is approved for UI-specific server interactions** within the Dashboard's web
+   deployment.
+3. **The Dashboard backend application layer is independent of Dioxus types and server functions.** The
+   application layer does not import UI-framework types into its contracts (§7.1).
+4. **REST and gRPC expose the same Dashboard application services.** Both adapters map to one shared
+   application layer (§7.1.1 rule 8); neither adapter owns business logic.
+5. **Core communication uses service interfaces, not direct data access.** No Core PostgreSQL tables, no
+   Qdrant collections (§10.2 Boundary 3).
+6. **Dioxus server functions must not bypass authorization or validation.** They enter the same
+   application layer through the same authorization boundary (§9) and the same validation as REST and
+   gRPC.
+7. **The Dashboard operates without any Core.** It starts, serves its operator interface, and reports
+   Core unavailability rather than failing (§10.6).
+8. **Cores operate without the Dashboard.** No Core depends on the Dashboard for startup, indexing, or
+   retrieval.
+9. **The Dashboard is not a proxy and not a mandatory dependency for agent-to-Core traffic.** Agents
+   reach Cores directly; the Dashboard observes and controls, it does not forward (§10.1).
+10. **Security boundaries are documented for both public API communication and UI communication** —
+    the external API boundary (Boundary 2) and the UI boundary (Boundary 1) have distinct, documented
+    trust assumptions (§9).
+
+### 10.6 Core consumption
+
+The Dashboard consumes Core REST and gRPC APIs through clients that share the same domain/application
+semantics. The Dashboard itself must not require a Core instance to start or serve its operator
+interface — it starts, degrades, and reports Core unavailability rather than failing.
+
+### 10.7 Framework discipline
 
 Dioxus for the Dashboard; no Leptos and Dioxus mixed in the same Dashboard application. Leptos for
 other web-first implementations; Dioxus where cross-platform UI reuse is valuable, and for desktop and
 mobile where appropriate.
+
+**Leptos clarification.** Leptos may consume the Dashboard's REST/JSON as an **external web client**.
+This does not introduce Leptos into the Dashboard application, and it does not require the Dioxus UI to
+use REST where Dioxus Fullstack is the more suitable mechanism. Leptos is a client of the published
+Dashboard contract, not a second UI framework inside the Dashboard.
 
 ---
 
@@ -746,10 +968,12 @@ See §8.2. Recommend client-supplied idempotency keys with bounded retries and a
 Document a deprecation window and a supported-version window before removing an operation. Applies to
 both REST and gRPC.
 
-### 12.7 Event schema evolution and retention (recommended)
+### 12.7 Event schema evolution and retention (recommended; coalescing unresolved)
 
 Version the event envelope so payloads can evolve without breaking consumers. Define retention per
-event class and make truncation visible to replaying clients (§6.5).
+event class and make truncation visible to replaying clients (§6.5). **Whether some event classes may be
+coalesced, and which events must be durably preserved, is an unresolved design question (§6.6).** No
+policy is decided here, and the §6.5 at-least-once plus `(job_id, sequence)` guarantees are unchanged.
 
 ### 12.8 Operational metrics (recommended)
 
@@ -807,6 +1031,14 @@ surfaced rather than silent; and **subscription disconnect does not cancel the d
 Rust: `conformance.rs` (18), `integration_pg.rs` (4), `integration_qdrant.rs` (7),
 `qualification.rs` (5), plus lib unit tests — 82 passing at `cbd9dc0`.
 
+### 13.5 Canonical-contract traceability (recommended)
+
+Verify that generated specifications and generated clients are traceable to their canonical source
+definitions (§7.1.1 rule 10). Assert that neither the OpenAPI document nor the `.proto` definitions are
+treated as independently authoritative for application behaviour, and that both transports preserve
+equivalent application semantics against shared fixtures. This is a **recommendation**; no generator is
+mandated (§7.1.2).
+
 ---
 
 ## 14. Implementation dependency map
@@ -848,6 +1080,16 @@ owner authorization.
 
 Stages 2 and 3 are independent of each other once stage 1 lands, and may proceed in parallel.
 
+**Incremental Stage 0 is not a prerequisite for any stage above.** Only active-snapshot selection and
+Stage 0 reconciliation/activation require the Stage 0 migration. The shared application layer,
+REST/JSON/OpenAPI hardening, gRPC/Tonic transport, cross-transport conformance, the Dashboard
+foundation, the multi-Core registry, and a basic durable job architecture may proceed without Stage 0.
+See `platform-evolution-plan.md` §5.4 for the capability-level dependency classification.
+
+**Durable replay dependency.** Stage 6 depends on stage 5's durable event/job capabilities, not on
+Stage 0. **Destructive reconciliation** is governed by the exact approved §7.6 three-condition rule plus
+the relevant implementation authorization; it is not implied by the existence of Stage 0.
+
 ### 14.4 Explicit non-authorization
 
 This document authorizes **architecture** for PD-26 … PD-29 only. It does not authorize:
@@ -875,6 +1117,23 @@ At authoring time, verified against `cbd9dc0e68beddf012fbf4fe144e4ff4549ea5f1`:
 - `_vector_clients()` confirmed still returning the raw client (`mcp_server.py:194-199`).
 - Dioxus stable versions confirmed from crates.io: framework 0.7.10, CLI 0.7.12.
 - No source, dependency, schema, migration, infrastructure, or runtime behaviour changed.
+
+### 15.1 Revision 2 verification (correction pass)
+
+Verified against `611c3a6e9cb22aac6f7e15bf5e0e599414582b3f`:
+
+- `HEAD == origin/main`; clean working tree; no untracked files; divergence `0 0`.
+- §5.1 no longer describes OpenAPI as the authoritative contract; §7.1 establishes the canonical
+  application contract and the transport-projection model, with the mandatory rules in §7.1.1.
+- §10 records the three independent Dashboard boundaries (§10.2), the logical diagram (§10.4), and the
+  ten mandatory boundary rules (§10.5), plus the Leptos clarification (§10.7).
+- §14.3 and `platform-evolution-plan.md` §5.4/§8 no longer gate the shared application layer, REST and
+  gRPC surfaces, conformance, Dashboard work, or basic durable jobs on Incremental Stage 0.
+- §6.6 records event coalescing and retention as **unresolved**, without weakening the §6.5
+  at-least-once plus `(job_id, sequence)` guarantees.
+- PD-6 remains **Deferred**; no owner-decision status changed; MBR-01…MBR-11 remain Proposed.
+- Documentation-only: no Rust, Python, Dashboard source, dependency manifest, schema, migration,
+  container, configuration, or runtime behaviour changed.
 
 ---
 

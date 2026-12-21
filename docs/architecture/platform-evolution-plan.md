@@ -2,6 +2,11 @@
 
 **Status:** Design proposal — no implementation, no runtime changes.
 **Date:** 2026-12-21
+**Revision 2 (2026-12-21):** baseline `611c3a6e9cb22aac6f7e15bf5e0e599414582b3f`. Architecture-correction
+pass: clarifies the canonical application contract versus OpenAPI/Protobuf transport roles (§7.4);
+records the three independent Dashboard communication boundaries (§5.2, §7.5); replaces the broad
+Incremental Stage 0 dependency with capability-level precision (§5.4, §8). PD-6 remains **Deferred**; no
+owner-decision status changed. Documentation-only.
 **Scope:** Architecture evolution for an independent Dashboard, an independent Rust Core, semantic
 chunking, async/incremental indexing, retrieval efficiency, multiple providers, identity/tenancy,
 deployment bundles, multi-user/multi-branch operation, and optional multi-Core orchestration.
@@ -280,6 +285,23 @@ and documentation — plus operational visibility (health, schema state, reconci
   not through Dioxus server functions alone.
 - **No direct PostgreSQL access from the frontend.**
 
+**Three independent communication boundaries (PD-29).** The Dashboard has three boundaries that must not
+be conflated — see §10.2 of
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+for the full specification and the ten mandatory rules:
+
+1. **Dashboard UI ⇄ Dashboard server** — Dioxus Fullstack for UI-specific server interactions. Server
+   functions are an implementation mechanism, not the sole definition of Dashboard capabilities.
+2. **External clients ⇄ Dashboard** — framework-independent REST/JSON and gRPC/Protobuf, consumable
+   **without Dioxus**. A Leptos client, or any other HTTP/gRPC client, must not require Dioxus
+   server-function compatibility.
+3. **Dashboard backend ⇄ Core services** — REST/JSON and gRPC/Protobuf with appropriate streaming, via
+   service interfaces only; no direct Core PostgreSQL table or vector-collection access.
+
+Leptos may consume the Dashboard's REST/JSON as an **external web client**. This does not introduce
+Leptos into the Dashboard application, and does not require the Dioxus UI to use REST where Dioxus
+Fullstack is the more suitable mechanism.
+
 Dashboard backend requirements: framework-independent application layer; REST/JSON interface;
 gRPC/Protobuf interface; Dioxus Fullstack UI integration; Core connection registry; health-check
 scheduler; configuration validation and persistence; authentication boundary; bounded asynchronous
@@ -391,9 +413,45 @@ here. This plan only describes how the new components *use* it.
   never activates a run; it only asks the reconciliation path to look again. This keeps incremental
   indexing correct across missed events, restarts, and out-of-order notifications.
 
-**Dependency:** incremental Stage 0 migration needs its own owner approval (OD-7). The Rust Core
-work that depends on Stage 1 cannot start until Stage 0 is approved and executed. See
-owner-decisions PD-6.
+**Dependency classification (capability-level).** Incremental Stage 0 migration needs its own owner
+approval (OD-7; PD-6 **Deferred**). It does **not** gate all Rust Core work. Only capabilities that
+actually consume snapshot state depend on it:
+
+**Not required by Stage 0:**
+
+- the shared Rust application layer (PD-27);
+- REST/JSON/OpenAPI contract hardening (PD-26);
+- the gRPC/Tonic transport (PD-26);
+- REST/gRPC cross-transport conformance (PD-26, PD-27);
+- the Dashboard implementation (PD-3, PD-29), including the multi-Core registry;
+- a basic durable asynchronous job architecture (PD-28) — job submission, leases, cancellation, and
+  observable progress do not require snapshot state.
+
+**Required by Stage 0:**
+
+- **active-snapshot selection** — choosing which snapshot is active;
+- **Stage 0 reconciliation and activation** — the reconciliation/activation path that reads and updates
+  snapshot membership.
+
+**Separately authorized, not implied by Stage 0:**
+
+- A **new durable job/event schema** requires its own migration authorization under ADR-006, distinct
+  from the Stage 0 migration. Approving PD-28 authorizes the job model; it does not authorize a schema
+  change by itself.
+- **SSE and gRPC streaming** depend on whichever durable event/job capabilities are selected, not on
+  Stage 0.
+- **Destructive reconciliation** is governed by the exact approved §7.6 three-condition rule **plus** the
+  relevant implementation authorization; it is not implied by the existence of Stage 0.
+
+Genuine dependencies that remain:
+
+- REST and gRPC adapters require the **shared application layer** (PD-27).
+- **Dashboard Core integration** requires **Core service interfaces** (PD-26).
+- **Durable replay** requires a **durable job/event design** (PD-28).
+- **Active-snapshot selection** is gated by **Stage 0**.
+
+See `application-transport-and-reactive-event-architecture.md` §14 for the capability-level
+dependency map, and §8 below for the revised phase table.
 
 ### 5.4.1 Durable asynchronous indexing
 
@@ -706,19 +764,25 @@ The Rust Core's `VectorBackend` trait mirrors this.
 
 ### 7.4 Rust Core worker API (PD-26, PD-27)
 
-The Rust Core exposes **one application contract projected onto two transports**:
+The Rust Core exposes **one canonical application contract projected onto two transports**. The
+canonical application contracts and the shared behavioral specification define what the system does;
+OpenAPI describes the REST wire representation and Protobuf definitions describe the gRPC wire
+representation. Neither transport specification is independently authoritative for application
+behaviour (§7.1 of
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)).
 
 - **REST/JSON (Axum)** — implemented. Resource-oriented paths under a versioned prefix, cursor
   pagination, structured error responses with stable application codes, and HTTP status mapping
-  documented in
-  [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §7.3.
+  documented in that document §7.3.
 - **gRPC/Protobuf (Tonic)** — approved, not implemented. Unary and streaming methods with the same
   application commands, queries, events, and results; gRPC status mapping in §7.4 of that document.
 
 Both transports bind to the **shared application layer** (PD-27): identical validation,
 authorization, cancellation, and error semantics; transport-specific DTOs mapping to shared commands,
 queries, and results; no transport type reaching the domain layer. The wire representations are not
-required to be identical; the application semantics are.
+required to be identical; the application semantics are. REST DTOs and Protobuf messages are transport
+representations, not canonical domain or application models, and no business logic is duplicated between
+the adapters.
 
 Job operations (`index_job`, `retrieval_job`, `reconcile_job`) remain idempotent and PG-authoritative,
 with no schema ownership. Durable asynchronous jobs and event subscriptions per PD-28 require schema
@@ -728,8 +792,23 @@ today.
 ### 7.5 Dashboard-to-Core interface
 
 The Dashboard backend consumes Core capabilities through REST/JSON and gRPC/Protobuf clients sharing
-the same domain/application semantics. Dioxus server functions serve UI-specific interactions only and
-are never the sole interface to Dashboard capabilities (PD-29).
+the same domain/application semantics, via **service interfaces** only — no direct Core PostgreSQL table
+or vector-collection access. Dioxus server functions serve UI-specific interactions only and are never
+the sole interface to Dashboard capabilities (PD-29).
+
+The Dashboard has **three independent communication boundaries**, specified in §10.2 of
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md):
+
+1. **Dashboard UI ⇄ Dashboard server** — Dioxus Fullstack for UI-specific interactions; server functions
+   are an implementation mechanism, not the sole definition of capabilities.
+2. **External clients ⇄ Dashboard** — framework-independent REST/JSON and gRPC/Protobuf, consumable
+   without Dioxus; a Leptos or other HTTP/gRPC client must not require Dioxus server-function
+   compatibility.
+3. **Dashboard backend ⇄ Core services** — REST/JSON and gRPC/Protobuf with appropriate streaming; no
+   direct Core data access.
+
+The Dashboard is a control plane, not a proxy: agent traffic reaches Cores directly. The Dashboard
+operates without any Core; Cores operate without the Dashboard.
 
 ---
 
@@ -744,27 +823,32 @@ owner decisions listed.
 | **P1** | Dashboard (read-only) | P0 | PD-3, PD-4, **PD-29** | Dioxus UI over a framework-independent Rust BFF; Dashboard shows projects/repos/runs/search read-only; no direct PG; REST and gRPC available as explicit service interfaces |
 | **P2** | Semantic chunking | — | PD-5 | tree-sitter symbol chunks; determinism preserved; ADR-001 re-embedding event approved |
 | **P3** | Incremental Stage 0 | — | PD-6 (OD-7) | Stage 0 migration executed; read-only; no `active_run_id` yet |
-| **P4** | Rust Core (perf path) | P3 | PD-1, PD-2, **PD-26**, **PD-27** | Rust worker executes embed/upsert fan-out; shared application layer above domain services; REST/JSON and gRPC/Protobuf both serve the same capabilities; Python Core unchanged in behavior |
-| **P4a** | Shared application layer extraction | — | **PD-27** | Handlers are thin adapters; domain services accept application types only; behaviour-preserving refactor |
-| **P4b** | REST/JSON/OpenAPI contract hardening | P4a | **PD-26** | OpenAPI published; versioning, pagination, idempotency, and error mapping specified and tested |
-| **P4c** | gRPC/Protobuf surface | P4a | **PD-26** | Tonic server with versioned `.proto` definitions; unary and streaming RPC; HTTP/2 |
-| **P4d** | Cross-transport conformance | P4b, P4c | **PD-26**, **PD-27** | Same fixtures pass through both adapters; equivalent application semantics asserted |
-| **P4e** | Durable async jobs and event persistence | P4a | **PD-28** | Job/lease/cancellation/sequence/event schema under ADR-006; subscription disconnect does not cancel the job |
-| **P4f** | SSE and gRPC streaming with replay | P4e | **PD-28** | Per-job monotonic sequence; `Last-Event-ID` and gRPC resume; at-least-once with `(job_id, sequence)` deduplication; bounded channels |
-| **P5** | Incremental Stage 1 + reconciler §7.6 | P3, P4 | PD-6 | Active-snapshot pointer; §7.6 three-condition rule; skeleton superseded |
+| **P4** | Rust Core (perf path) | — | PD-1, PD-2, **PD-26**, **PD-27** | Rust worker executes embed/upsert fan-out; shared application layer above domain services; REST/JSON and gRPC/Protobuf both serve the same capabilities; Python Core unchanged in behavior. **Not gated by P3** — only active-snapshot selection and Stage 0 reconciliation/activation require Stage 0 |
+| **P4a** | Shared application layer extraction | — | **PD-27** | Handlers are thin adapters; domain services accept application types only; behaviour-preserving refactor. Not gated by P3 |
+| **P4b** | REST/JSON/OpenAPI contract hardening | P4a | **PD-26** | OpenAPI published; versioning, pagination, idempotency, and error mapping specified and tested. Not gated by P3 |
+| **P4c** | gRPC/Protobuf surface | P4a | **PD-26** | Tonic server with versioned `.proto` definitions; unary and streaming RPC; HTTP/2. Not gated by P3 |
+| **P4d** | Cross-transport conformance | P4b, P4c | **PD-26**, **PD-27** | Same fixtures pass through both adapters; equivalent application semantics asserted. Not gated by P3 |
+| **P4e** | Durable async jobs and event persistence | P4a | **PD-28** | Job/lease/cancellation/sequence/event schema under ADR-006; subscription disconnect does not cancel the job. **Requires its own migration authorization under ADR-006 — distinct from the Stage 0 migration.** Not gated by P3 |
+| **P4f** | SSE and gRPC streaming with replay | P4e | **PD-28** | Per-job monotonic sequence; `Last-Event-ID` and gRPC resume; at-least-once with `(job_id, sequence)` deduplication; bounded channels. Not gated by P3 |
+| **P5** | Incremental Stage 1 + reconciler §7.6 | **P3**, P4 | PD-6 | Active-snapshot pointer; §7.6 three-condition rule; skeleton superseded. **Gated by P3**: active-snapshot selection and Stage 0 reconciliation/activation require the Stage 0 migration |
 | **P6** | Multiple providers | P2, P4 | PD-7, PD-8 | Voyage AI embedding provider; vector backend per MBR approval |
 | **P7** | Multi-Core orchestration | P4, P5 | PD-2 | Coordinator dispatches jobs; MCP surface unchanged |
 | **P8** | Deployment bundles | P1, P4 | PD-9 | Versioned bundles; additive overlays; `.env` names-only |
 
-**Critical path:** P0 → P1 (Dashboard needs auth). P4a → P4b/P4c → P4d → P4e → P4f (transport and
-reactive stages depend on the shared application layer). P3 → P4 → P5 (Rust Core needs Stage 0/1).
-P2 (semantic chunking) is independent but triggers ADR-001 re-embedding. P4b and P4c are independent
-of each other once P4a lands and may proceed in parallel.
+**Critical path (capability-level).** P0 → P1 (Dashboard needs auth). P4a → P4b/P4c → P4d → P4e → P4f
+(transport and reactive stages depend on the shared application layer). P4a–P4f are **not gated by P3**;
+only P5's active-snapshot selection and Stage 0 reconciliation/activation require the Stage 0 migration.
+P3 and P4 therefore progress **partially independently**: the shared application layer, REST/JSON and
+gRPC surfaces, cross-transport conformance, the Dashboard foundation, and a basic durable job
+architecture may proceed without Stage 0. P2 (semantic chunking) is independent but triggers ADR-001
+re-embedding. P4b and P4c are independent of each other once P4a lands and may proceed in parallel.
 
 **Phase status.** P4 is **partially implemented**: the Rust Core exists with domain services and a
 REST/JSON surface (Stage C). P4a–P4f are **not started**. P1 is **not started** (`services/dashboard`
 absent). Approving PD-26…PD-29 authorizes the architecture only; each phase still requires its own
-implementation authorization.
+implementation authorization. Approving PD-28 authorizes the job model but does not by itself authorize
+the job/event schema migration, which requires separate authorization under ADR-006. PD-6 remains
+**Deferred**.
 
 ---
 
