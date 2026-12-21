@@ -134,7 +134,7 @@ Each live operation is classified into exactly one of five categories:
 | 13 | Filter OR / NOT across keys | B | `Filter` is a conjunction only (`must`); no OR/NOT. Scope isolation does not need them today; record as a semantic limitation, extend only if a consumer requires it |
 | 14 | Empty-result vs missing-record | A | `search()` returns `[]` for no matches; `get_by_ids()` returns `[]` for unknown ids |
 | 15 | Payload projection (`with_payload`) | A | `search(with_payload=…)` and `get_by_ids(with_vectors=…)` express it |
-| 16 | Consistency / visibility model | B | The contract is **silent** on consistency today. `base.py:109-116` documents PostgreSQL authority and the PG-first write ordering, not a visibility guarantee. The live path must not assume Qdrant's synchronous visibility when a backend differs; report, never disguise. See §4.6 for the proposed minimum guarantee |
+| 16 | Consistency / visibility model | B | The contract is **silent** on consistency today. `base.py:109-116` documents PostgreSQL authority and the PG-first write ordering, not a visibility guarantee. The live path must not assume Qdrant's synchronous visibility when a backend differs; report, never disguise. See §4.6 for the proposed mandatory conformance requirement |
 | 17 | Timeout / retry / cancellation | B | Startup uses `asyncio.wait_for` with a deadline; the write path has retry. The contract does not specify these; preserve them at the service layer, not in the contract |
 | 18 | Idempotency (upsert/delete by id) | A | Contract upsert and delete are idempotent |
 | 19 | **Full-collection scan for reconciliation** | **E** | **No contract operation enumerates all points. `get_by_ids()` and `existing_ids()` need ids; the reconciler must scan. New portable method required (§4.2)** |
@@ -205,8 +205,9 @@ Design rationale:
   the cursor to its offset; other adapters map it to their native pagination.
 - `with_payload=True` is required by the reconciler to read `content_hash` (`reconcile.py:94-95`).
 - The operation is read-only and idempotent; it never creates or mutates.
-- The reconciler keeps its page size (`SCROLL_PAGE_SIZE = 256`) and its orphan logic; only the client
-  call changes from `self._client.scroll(...)` to `self._backend.scroll(...)`.
+- The reconciler keeps its page size (`SCROLL_PAGE_SIZE = 256`) and its scan logic; only the client
+  call changes from `self._client.scroll(...)` to `self._backend.scroll(...)`. See Stage 4 (§5) for the
+  non-destructive boundary of the migrated reconciler.
 
 This is the only new contract method required. No other live operation needs a new method.
 
@@ -354,32 +355,52 @@ docstring) documents that PostgreSQL remains authoritative for ownership and sna
 ordering is PG-first with nothing rolled back on failure. It documents **authority and ordering, not a
 consistency or visibility guarantee**. No capability in `capabilities.py` and no setting expresses a
 consistency model. The contract neither requires read-after-write visibility nor permits eventual
-consistency in writing; this section proposes the smallest defensible guarantee. It is a proposal, not
-a claim that the current contract already supports it.
+consistency in writing; this section proposes the mandatory conformance requirement defined below. It is
+a proposal, not a claim that the current contract already supports it.
 
-**Minimum guarantee: eventual visibility, not read-after-write.** The portable contract should guarantee
-exactly two things:
+**Mandatory guarantee: eventual visibility, enforced by conformance.** The portable contract guarantees
+exactly two mandatory semantics. Both are conformance requirements, not optional notes and not a
+configuration profile:
 
 1. **Write acknowledgement.** A successful `upsert` or `delete` return means the backend accepted the
    operation (the returned count reflects accepted points/ids). Acknowledgement is **not** a promise
-   that the point is already visible to `search`.
-2. **Eventual search visibility.** Every acknowledged point becomes visible to subsequent `search`
-   calls without further intervention — no permanent invisibility. The contract does **not** require
-   read-after-write visibility: a point written and acknowledged may be temporarily absent from search
-   results on a backend whose native consistency is weaker than Qdrant's.
+   that the point is already visible to `search`. Write acknowledgement and visibility are distinct.
+2. **Eventual visibility, both directions.** An acknowledged `upsert` must eventually become visible to
+   subsequent `search` calls without further intervention; an acknowledged `delete` must eventually stop
+   returning the deleted point from subsequent `search` calls. No permanent invisibility and no permanent
+   resurrection in either direction. The contract does **not** require read-after-write visibility: a
+   point that is written or deleted and acknowledged may be temporarily absent or temporarily present in
+   search results on a backend whose native consistency is weaker than Qdrant's.
 
 Read-after-write is deliberately **not** required, because it is the strongest guarantee most providers
-offer and the smallest defensible contract does not need it: PostgreSQL is authoritative (OD-8) and the
+offer and the smallest mandatory contract does not need it: PostgreSQL is authoritative (OD-8) and the
 live search path re-checks every candidate against PostgreSQL (`retrieval/search.py:171-232`). A
-temporarily invisible point therefore lowers **recall**, never **correctness** — it is simply not
-returned as a candidate, and PostgreSQL hydration is unaffected.
+temporarily invisible or temporarily stale point therefore lowers **recall** or **freshness**, never
+**correctness** — it is simply not returned as a candidate, or returned and then discarded by the PG
+re-check. PostgreSQL hydration is unaffected either way.
 
-**Weaker-native-consistency adapters.** An adapter whose native consistency is weaker than eventual
-visibility must still satisfy the minimum; if it genuinely cannot, it must say so rather than silently
-downgrade. The deviation is reported through the **existing** `BackendCapabilities.notes` field
-(`capabilities.py:77`) — no new capability flag and no new setting is added. This keeps the contract at
-the smallest defensible size: consistency is a documented mandatory semantic enforced by conformance
-tests, not a negotiable capability and not a configuration profile.
+**Search absence is never evidence of absence in PostgreSQL.** An id missing from search results (for any
+consistency reason, including eventual visibility) is never interpreted as proof that the corresponding
+`code_chunks` row does not exist. This applies to every consumer: search, skip-existing, migration
+transfer, and reconciliation. PostgreSQL remains the only authority for existence and membership.
+
+**Mandatory conformance; `BackendCapabilities.notes` is informational only.** Eventual visibility is a
+mandatory semantic of the contract, enforced by the conformance tests (§6). An adapter that cannot satisfy
+it is a **non-conforming implementation of this contract**, not a weaker-but-acceptable variant. The
+existing `BackendCapabilities.notes` field (`capabilities.py:77`) is an informational description of the
+adapter's native consistency model and latency characteristics; it is **not** a waiver and cannot make a
+non-conforming provider acceptable. No new capability flag and no new setting is added. Native consistency
+information stays separate from mandatory contract conformance.
+
+**Provider selection and startup validation must not silently accept non-conforming semantics.** A backend
+whose native consistency cannot satisfy eventual visibility in both directions must be rejected
+explicitly at selection or startup (a `CapabilityError`), not silently downgraded or quietly tolerated.
+The rejection is reported through the existing contract error types (`backends/errors.py`); no new error
+type is introduced.
+
+**No configurable consistency mode.** The contract does not expose a consistency setting or profile. A new
+configurable consistency mode is introduced only if a demonstrated need arises; until then a single
+mandatory semantic applies to every conforming backend.
 
 **Application handling of temporarily invisible writes.** The live services must never misclassify a
 temporarily invisible point as a missing record, and must never trigger unsafe repair from invisibility:
@@ -419,7 +440,7 @@ lifecycle decision (§4.3) is the gate for Stage 1.
 
 - Add `scroll()` to `VectorStoreBackend` (`backends/base.py`) and implement it in `QdrantBackend`
   (`backends/qdrant.py`) by mapping the opaque cursor to the Qdrant offset.
-- Document the minimum consistency guarantee (§4.6) in the `VectorStoreBackend` contract docstring; no
+- Document the mandatory consistency guarantee (§4.6) in the `VectorStoreBackend` contract docstring; no
   new capability and no new setting is added.
 - Reconcile the duplicate `VectorRecord` and `CollectionConfigError` (§4.1).
 - Unify `QdrantDatabase.check()` onto `QdrantBackend.health()` (§4.3 Option 1 or 2).
@@ -447,20 +468,28 @@ This establishes the final contract surface before any service is migrated.
 - Propagate the constructor change to `RepositoryIndexer`, `AgentMemoryService`, and the documentation
   services (§4.4). No MCP tool signature changes.
 
-### Stage 4 — Migrate reconciliation and maintenance
+### Stage 4 — Migrate reconciliation to non-destructive scanning (reporting only)
 
 - Change `QdrantReconciler` to accept a `VectorStoreBackend` and call `backend.scroll(...)` for the
-  orphan scan and `backend.delete(...)` / `sync.sync_records(...)` for repair
-  (`sync/reconcile.py:46-109`).
-- Migrate the mechanics only: `self._client.scroll(...)` → `self._backend.scroll(...)` and
-  `self._client.delete(...)` → `self._backend.delete(...)`, keeping the page size
-  (`SCROLL_PAGE_SIZE = 256`) and the existing orphan rule unchanged. The current Python skeleton deletes
-  on "no PG row **or** stale `content_hash`" (`sync/reconcile.py:90-95`); this is **not** the §7.6
-  three-condition rule, which lives in the Rust Core. Stage 4 therefore does **not** introduce §7.6 into
-  the Python path; it preserves the skeleton's semantics behind the contract. The §7.6 three-condition
-  rule remains the target and is enforced when the Rust Core supersession lands at Incremental Stage 1
-  (PD-6). The reconciler is currently unwired (`reconcile_interval_seconds = 0`), so migrating it here
-  keeps the Python path consistent but does not change runtime until it is wired.
+  orphan scan (`sync/reconcile.py:46-109`).
+- Migrate the mechanics only: `self._client.scroll(...)` → `self._backend.scroll(...)`, keeping the page
+  size (`SCROLL_PAGE_SIZE = 256`).
+- **Restrict Stage 4 to non-destructive scanning and reporting.** The migrated reconciler scans, detects
+  orphan and stale points, and reports them (via `ReconcileSummary`); it does **not** delete. Backfill of
+  missing points via idempotent `sync.sync_records(...)` is the only permitted mutation and is
+  non-destructive.
+- **Defer destructive deletion migration.** The current Python skeleton deletes on "no PG row **or** stale
+  `content_hash`" (`sync/reconcile.py:90-95`). This is **not** the §7.6 three-condition rule, which lives
+  in the Rust Core, and it must not be carried into the provider-independent path as a deletion
+  authority. Destructive reconciliation (deletes) is deferred until the approved §7.6 Rust Core
+  reconciler lands at Incremental Stage 1 (PD-6) and is separately authorised. A stale `content_hash`
+  alone must never authorise deletion of a point whose PostgreSQL row exists; under §7.6 such a point is
+  updated (re-upserted), not deleted.
+- **Partial or best-effort scans cannot independently authorise deletion.** Deletion requires the full §7.6
+  three-condition gate evaluated against PostgreSQL, independent of scan completeness (§4.2). Because
+  Stage 4 performs no deletes, this guarantee holds trivially here and is not weakened.
+- **The reconciler stays unwired.** `reconcile_interval_seconds = 0`; Stage 4 migrates the type and its
+  scan mechanics but does not wire or enable it. Wiring remains a separate decision.
 
 ### Stage 5 — Remove raw-client access from the application layer
 
@@ -520,9 +549,9 @@ No new test framework or dependency is introduced. Tests use the existing pytest
 | 2 | Filter OR / NOT not representable | `Filter` is a conjunction only. Scope isolation does not need OR/NOT today. Extend only if a consumer requires it; do not pre-build. |
 | 3 | Duplicate type reconciliation | `VectorRecord` and `CollectionConfigError` each exist twice. Choosing the contract type as canonical may break an import; verify at Stage 1. |
 | 4 | Lifecycle double-close | If both `QdrantDatabase` and `vector_backend` close the client, one close is a no-op or an error. §4.3 resolves this; the choice is an implementation note. |
-| 5 | Reconciler is unwired | `reconcile_interval_seconds = 0`; the reconciler is superseded at Incremental Stage 1 (PD-6). Migrating it now keeps the Python path consistent but has no runtime effect until wired. Wiring is a separate decision. |
+| 5 | Reconciler is unwired | `reconcile_interval_seconds = 0`; the reconciler is superseded at Incremental Stage 1 (PD-6). Stage 4 migrates non-destructive scanning and reporting only and defers destructive deletion to the approved §7.6 Rust Core reconciler; it has no runtime effect until wired. Wiring is a separate decision. |
 | 6 | `AgentMemoryService` not exposed via MCP | `memory/service.py` is implemented but not wired into `mcp_server.py`. Migrating its constructor is safe but unobservable until exposed. |
-| 7 | Consistency/visibility assumptions | The contract is silent on consistency today; §4.6 proposes the minimum guarantee (eventual visibility, no read-after-write requirement). A non-Qdrant backend may have weaker native visibility; the live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
+| 7 | Consistency/visibility assumptions | The contract is silent on consistency today; §4.6 proposes a mandatory conformance requirement (eventual visibility in both directions; no read-after-write requirement). A backend that cannot satisfy it is non-conforming and must be rejected explicitly at selection/startup, not silently downgraded. The live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
 | 8 | No benchmark claims | No profile is "measured" until §H.4 runs. This migration makes no performance claim. |
 
 ---
@@ -534,11 +563,14 @@ The migration is complete when all of the following hold:
 1. No application module outside `backends/` imports `qdrant_client` or constructs an
    `AsyncQdrantClient`; every vector operation goes through `VectorStoreBackend`.
 2. The contract exposes `scroll()` and the Qdrant adapter implements it with conformance tests passing.
-3. `SemanticSearchService`, `QdrantSyncService`, `QdrantReconciler`, and the collection bootstrap all
-   accept and use the backend, with behaviour unchanged.
+3. `SemanticSearchService`, `QdrantSyncService`, and the collection bootstrap accept and use the backend
+   with behaviour unchanged; the `QdrantReconciler` accepts the backend and performs non-destructive
+   scanning and reporting only, with no deletes.
 4. Exactly one owner closes the vector client on shutdown; no double-close.
-5. PG-first write ordering, PG hydration and isolation re-check, §7.6 deletion rule, retry and
-   failed-sync semantics, and all MCP tool contracts are unchanged.
+5. PG-first write ordering, PG hydration and isolation re-check, retry and failed-sync semantics, and all
+   MCP tool contracts are unchanged. The §7.6 deletion rule is unchanged and is not introduced into or
+   enforced by the Python path by this migration; destructive reconciliation remains deferred to the
+   approved §7.6 Rust Core reconciler (PD-6).
 6. Collection names, UUIDv7 point ids, payload fields, and 1024-dim Cosine pinning are unchanged.
 7. The full suite, ruff, and mypy pass; integration tests skip cleanly without the database gate.
 8. No ADR is modified; no schema, dependency, Docker, or vector-data change occurs.
@@ -569,8 +601,11 @@ existing identifiers and statuses.
 or PD-6; each retains its own Proposed status and its own authorisation field. Each implementation stage
 (Stages 1–6) remains individually gated by the owner authorisation recorded against PD-25; Stage 0 is
 design only. Stage 4 must respect the Incremental Indexing roadmap and its supersession decisions: the
-Python reconciler skeleton is superseded by the Rust Core at Incremental Stage 1 (PD-6), so Stage 4
-preserves the skeleton's semantics and does not pre-empt that supersession.
+Python reconciler skeleton's destructive deletion path is superseded by the Rust Core §7.6 reconciler at
+Incremental Stage 1 (PD-6), so Stage 4 restricts the Python reconciler to non-destructive scanning and
+reporting and does not carry the skeleton's unsafe "no PG row or stale hash" deletion into the
+provider-independent path. Destructive reconciliation is deferred until the approved §7.6 reconciler is
+separately authorised.
 
 ---
 
