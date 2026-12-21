@@ -1,10 +1,16 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REQUIRED_EMBEDDING_DIMENSIONS = 1024
+
+VectorBackend = Literal["qdrant"]
+ConfigMode = Literal["compatibility", "native_tuned"]
+TuningProfileName = Literal[
+    "balanced", "low_latency", "high_throughput", "low_memory", "high_recall"
+]
 
 
 class Settings(BaseSettings):
@@ -27,6 +33,10 @@ class Settings(BaseSettings):
     qdrant_code_collection: str = "code_chunks"
     qdrant_memory_collection: str = "agent_memories"
     qdrant_docs_collection: str = "documentation_chunks"
+
+    vector_backend: VectorBackend = "qdrant"
+    vector_config_mode: ConfigMode = "compatibility"
+    vector_tuning_profile: TuningProfileName | None = None
 
     embedding_base_url: str
     embedding_model: str = "unsloth/Qwen3-Embedding-0.6B"
@@ -66,6 +76,21 @@ class Settings(BaseSettings):
         if value != REQUIRED_EMBEDDING_DIMENSIONS:
             raise ValueError(f"EMBEDDING_DIMENSIONS must be {REQUIRED_EMBEDDING_DIMENSIONS}")
         return value
+
+    @model_validator(mode="after")
+    def _validate_vector_config(self) -> Settings:
+        """Reject a tuning profile selected under ``compatibility`` mode.
+
+        In ``compatibility`` mode only the portable contract applies, so a
+        backend-specific tuning profile is meaningless and must fail loudly
+        rather than be silently ignored.
+        """
+        if self.vector_config_mode == "compatibility" and self.vector_tuning_profile is not None:
+            raise ValueError(
+                "VECTOR_TUNING_PROFILE requires VECTOR_CONFIG_MODE=native_tuned; "
+                "compatibility mode applies only the portable contract"
+            )
+        return self
 
     @property
     def is_production(self) -> bool:

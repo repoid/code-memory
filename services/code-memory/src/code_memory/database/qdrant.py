@@ -14,8 +14,10 @@ class QdrantDatabase:
         url: str,
         api_key: str | None = None,
         collections: tuple[str, ...] = (),
+        *,
+        client: AsyncQdrantClient | None = None,
     ) -> None:
-        self._client = AsyncQdrantClient(url=url, api_key=api_key)
+        self._client = client if client is not None else AsyncQdrantClient(url=url, api_key=api_key)
         self._collections = collections
 
     @property

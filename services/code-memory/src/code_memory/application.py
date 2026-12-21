@@ -3,6 +3,8 @@ import logging
 import time
 from typing import Any
 
+from code_memory.backends import VectorStoreBackend
+from code_memory.backends.factory import create_backend
 from code_memory.config import Settings
 from code_memory.database import PostgresDatabase, QdrantDatabase, RedisDatabase, SchemaGate
 from code_memory.database.schema import (
@@ -31,6 +33,7 @@ class Application:
         self.postgres: PostgresDatabase | None = None
         self.redis: RedisDatabase | None = None
         self.qdrant: QdrantDatabase | None = None
+        self.vector_backend: VectorStoreBackend | None = None
         self.embeddings: UnslothEmbeddingProvider | None = None
         self.schema = SchemaGate()
         self._started = False
@@ -43,6 +46,7 @@ class Application:
         settings = self.settings
         self.postgres = PostgresDatabase(settings.database_url)
         self.redis = RedisDatabase(settings.redis_url)
+        self.vector_backend = create_backend(settings)
         self.qdrant = QdrantDatabase(
             settings.qdrant_url,
             api_key=settings.qdrant_api_key,
@@ -51,6 +55,7 @@ class Application:
                 settings.qdrant_memory_collection,
                 settings.qdrant_docs_collection,
             ),
+            client=self.vector_backend.client,
         )
         self.embeddings = UnslothEmbeddingProvider(
             base_url=settings.embedding_base_url,
