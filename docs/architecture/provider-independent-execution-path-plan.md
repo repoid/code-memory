@@ -392,11 +392,33 @@ adapter's native consistency model and latency characteristics; it is **not** a 
 non-conforming provider acceptable. No new capability flag and no new setting is added. Native consistency
 information stays separate from mandatory contract conformance.
 
-**Provider selection and startup validation must not silently accept non-conforming semantics.** A backend
-whose native consistency cannot satisfy eventual visibility in both directions must be rejected
-explicitly at selection or startup (a `CapabilityError`), not silently downgraded or quietly tolerated.
-The rejection is reported through the existing contract error types (`backends/errors.py`); no new error
-type is introduced.
+**Conformance verification and rejection.** The mandatory semantics above are a contract property, not a
+capability flag, not a `notes` entry, and not a configuration value. Conformance is established by
+evidence and enforced at selection and startup:
+
+- **Evidence required before an adapter claims conformance.** An adapter may claim conformance only after
+  it passes the consistency conformance tests (§6) against a reachable backend instance and has recorded
+  integration evidence for that provider. `BackendCapabilities.notes` is descriptive only; it is never the
+  basis of a conformance claim, an authorization, or a negotiation.
+- **Provider-native guarantees are recorded separately.** A provider's native consistency options are
+  recorded as provider evidence and integration notes, not as a contract capability and not through
+  `notes` as an authorization mechanism. The three capability layers in `capabilities.py` (adapter-exposed
+  mandatory/optional, provider-native `native_capabilities`, and version provenance) are unchanged.
+- **Unknown or unverified consistency is treated as non-conforming.** An adapter whose consistency is
+  unknown or unverified is not silently accepted; it is treated as non-conforming until conformance
+  evidence exists, and selection must not choose it on the strength of `notes` or an assumption.
+- **Rejection at selection/startup.** A known non-conforming or unverified adapter is rejected at
+  selection or startup through the existing error vocabulary, never silently downgraded: the
+  mandatory-capability validation path (`factory._validate_capabilities`, `factory.py:57-64`) is extended
+  to include the consistency conformance requirement, and the failure is reported via `CapabilityError`
+  (`base.py:130-135`, `errors.py:52`) for the unsupported consistency semantic or `ConfigError`
+  (`errors.py:60`) for an invalid selection. No new error type is introduced.
+- **Convergence bound (unresolved).** The contract guarantees visibility converges eventually but fixes no
+  maximum convergence time. An operational guarantee (for example, a convergence-latency SLO) may require
+  a maximum bound; the trade-off is that a fixed bound is provider- and workload-specific and needs
+  per-provider measurement and periodic re-validation, while an invented universal value would be
+  arbitrary and unmeasured. No value is invented; this is recorded as an unresolved decision, and any
+  bound is an operational SLO decision, not a contract capability and not a consistency mode.
 
 **No configurable consistency mode.** The contract does not expose a consistency setting or profile. A new
 configurable consistency mode is introduced only if a demonstrated need arises; until then a single
@@ -442,11 +464,18 @@ lifecycle decision (§4.3) is the gate for Stage 1.
   (`backends/qdrant.py`) by mapping the opaque cursor to the Qdrant offset.
 - Document the mandatory consistency guarantee (§4.6) in the `VectorStoreBackend` contract docstring; no
   new capability and no new setting is added.
+- Add consistency conformance tests (§4.6, §6) that exercise upsert and delete visibility, and reject a
+  non-conforming or unverified adapter at selection/startup through the existing `CapabilityError` path
+  (`base.py:130-135`, `factory.py:57-64`). Consistency verification is a Stage 1 deliverable, not implied.
 - Reconcile the duplicate `VectorRecord` and `CollectionConfigError` (§4.1).
-- Unify `QdrantDatabase.check()` onto `QdrantBackend.health()` (§4.3 Option 1 or 2).
+- Commit the client-lifecycle decision to **Option 1** (§4.3); Option 2 is not an implementation
+  alternative. `VectorStoreBackend` is the sole vector client owner: application readiness uses the
+  backend (`QdrantDatabase.check()` unified onto `QdrantBackend.health()`), collection bootstrap uses
+  `backend.ensure_collection(...)` (Stage 3), and application shutdown closes the backend exactly once
+  with `QdrantDatabase` removed from the application path (Stage 5). No second lifecycle owner is retained.
 - Add conformance tests for `scroll()` (§6).
 
-This establishes the final contract surface before any service is migrated.
+This establishes the final contract surface and the lifecycle direction before any service is migrated.
 
 ### Stage 2 — Migrate the read/search path
 
@@ -512,6 +541,19 @@ This establishes the final contract surface before any service is migrated.
 - **Contract conformance** (`tests/test_backends.py`): extend the existing suite with tests for the new
   `scroll()` operation — pagination, cursor opacity, `with_payload`, empty collection, and error
   normalization. Existing 49 tests stay unchanged.
+- **Consistency conformance (§4.6).** Extend the contract suite with tests that exercise the mandatory
+  eventual-visibility semantics against a reachable backend:
+  - **Upsert visibility.** Upsert an acknowledged point, then poll `search` until the point appears,
+    within a bounded observation window (a fixed poll count and wall-clock deadline). Assert it becomes
+    visible.
+  - **Delete visibility.** Delete an acknowledged point, then poll `search` until the point no longer
+    appears, within the same bounded window. Assert it stops appearing.
+  - **Bounded window, not proof.** The window establishes that visibility converges within the bound for
+    the tested provider and workload; it is empirical evidence, not a mathematical proof of the unbounded
+    "eventually" guarantee. Passing within a bound does not convert the guarantee into a proven bound.
+  - **No read-after-write assertion.** Tests do not require visibility immediately after acknowledgement.
+  - **Unverified adapters.** An adapter without recorded conformance evidence is rejected at
+    selection/startup (§4.6), not silently accepted, and is not run as if conforming.
 - **Live-path behaviour**: add tests that each migrated service calls the backend contract (mock the
   backend, assert the contract method is invoked with the expected arguments) and that the PG-first
   ordering, failure marking, and retry semantics are preserved.
@@ -553,6 +595,7 @@ No new test framework or dependency is introduced. Tests use the existing pytest
 | 6 | `AgentMemoryService` not exposed via MCP | `memory/service.py` is implemented but not wired into `mcp_server.py`. Migrating its constructor is safe but unobservable until exposed. |
 | 7 | Consistency/visibility assumptions | The contract is silent on consistency today; §4.6 proposes a mandatory conformance requirement (eventual visibility in both directions; no read-after-write requirement). A backend that cannot satisfy it is non-conforming and must be rejected explicitly at selection/startup, not silently downgraded. The live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
 | 8 | No benchmark claims | No profile is "measured" until §H.4 runs. This migration makes no performance claim. |
+| 9 | Convergence bound for operational guarantees | The contract guarantees eventual visibility but fixes no maximum convergence time (§4.6). An operational SLO may require a bound; a fixed bound is provider- and workload-specific and needs per-provider measurement and periodic re-validation, while an invented universal value would be arbitrary. Recorded as an unresolved decision; no value invented, and any bound is an SLO decision, not a contract capability or consistency mode. |
 
 ---
 
@@ -563,17 +606,24 @@ The migration is complete when all of the following hold:
 1. No application module outside `backends/` imports `qdrant_client` or constructs an
    `AsyncQdrantClient`; every vector operation goes through `VectorStoreBackend`.
 2. The contract exposes `scroll()` and the Qdrant adapter implements it with conformance tests passing.
-3. `SemanticSearchService`, `QdrantSyncService`, and the collection bootstrap accept and use the backend
+3. The mandatory consistency semantics (§4.6) are verified: conformance tests exercise both upsert and
+   delete visibility within a bounded observation window, and a non-conforming or unverified adapter is
+   rejected at selection/startup via `CapabilityError` rather than silently accepted. Finite tests are
+   recorded as evidence within the bound, not as proof of the unbounded guarantee.
+4. `SemanticSearchService`, `QdrantSyncService`, and the collection bootstrap accept and use the backend
    with behaviour unchanged; the `QdrantReconciler` accepts the backend and performs non-destructive
    scanning and reporting only, with no deletes.
-4. Exactly one owner closes the vector client on shutdown; no double-close.
-5. PG-first write ordering, PG hydration and isolation re-check, retry and failed-sync semantics, and all
+5. Client lifecycle follows §4.3 Option 1: `VectorStoreBackend` is the sole vector client owner,
+   application readiness uses the backend, collection bootstrap uses `ensure_collection()`, shutdown
+   closes the backend exactly once, `QdrantDatabase` is removed from the application path, and no second
+   lifecycle owner is retained.
+6. PG-first write ordering, PG hydration and isolation re-check, retry and failed-sync semantics, and all
    MCP tool contracts are unchanged. The §7.6 deletion rule is unchanged and is not introduced into or
    enforced by the Python path by this migration; destructive reconciliation remains deferred to the
    approved §7.6 Rust Core reconciler (PD-6).
-6. Collection names, UUIDv7 point ids, payload fields, and 1024-dim Cosine pinning are unchanged.
-7. The full suite, ruff, and mypy pass; integration tests skip cleanly without the database gate.
-8. No ADR is modified; no schema, dependency, Docker, or vector-data change occurs.
+7. Collection names, UUIDv7 point ids, payload fields, and 1024-dim Cosine pinning are unchanged.
+8. The full suite, ruff, and mypy pass; integration tests skip cleanly without the database gate.
+9. No ADR is modified; no schema, dependency, Docker, or vector-data change occurs.
 
 ---
 
