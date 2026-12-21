@@ -10,6 +10,8 @@ the client it exposes, so their behaviour is unchanged.
 
 import logging
 from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from uuid import UUID
 
 from qdrant_client import AsyncQdrantClient
@@ -43,7 +45,60 @@ from code_memory.sync.collections import (
 
 logger = logging.getLogger(__name__)
 
-QDRANT_VERSION = "1.20"
+
+def _distribution_version(name: str, fallback: str) -> str:
+    """Installed distribution version, or ``fallback`` when not found."""
+    try:
+        return _pkg_version(name)
+    except PackageNotFoundError:
+        return fallback
+
+
+#: Code Memory adapter implementation version. Identifies the adapter, not Qdrant.
+ADAPTER_VERSION = _distribution_version("code-memory", "0.1.0")
+#: Installed qdrant-client package version, detected at import.
+QDRANT_CLIENT_VERSION = _distribution_version("qdrant-client", "unknown")
+
+#: Qdrant provider-native features the adapter does not yet expose. Informational
+#: only; runtime negotiation relies on adapter-exposed capabilities.
+_QDRANT_NATIVE_CAPABILITIES: dict[str, bool] = {
+    "partial_update": True,
+    "sparse_vectors": True,
+    "hybrid_search": True,
+    "full_text_search": True,
+    "quantization": True,
+    "advanced_ranking": False,
+    "distributed_search": True,
+    "replication": True,
+}
+
+#: Capability note describing provider-native features the adapter does not expose.
+_QDRANT_NATIVE_NOTE = (
+    "Qdrant natively supports partial updates, sparse vectors, hybrid search, "
+    "full-text search, quantization, distributed search, and replication; the "
+    "Code Memory adapter does not expose them yet."
+)
+
+#: Qdrant tuning knobs verified against qdrant-client request and collection
+#: models. Values are only applied once a profile has been benchmarked.
+_QDRANT_TUNABLE_KEYS: frozenset[str] = frozenset(
+    {
+        "hnsw_ef",
+        "exact",
+        "indexed_only",
+        "acorn",
+        "quantization",
+        "deleted_threshold",
+        "vacuum_min_vector_number",
+        "default_segment_number",
+        "max_segment_size",
+        "memmap_threshold",
+        "indexing_threshold",
+        "flush_interval_sec",
+        "max_optimization_threads",
+        "prevent_unoptimized",
+    }
+)
 
 _DISTANCE_BY_NAME: dict[str, qm.Distance] = {
     "cosine": qm.Distance.COSINE,
@@ -68,8 +123,14 @@ class QdrantBackend(VectorStoreBackend):
         *,
         client: AsyncQdrantClient | None = None,
     ) -> None:
-        self._client = client if client is not None else AsyncQdrantClient(url=url, api_key=api_key)
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            self._client = AsyncQdrantClient(url=url, api_key=api_key)
+            self._owns_client = True
         self._collections = collections
+        self._tuning_knobs: dict[str, object] = {}
 
     @property
     def name(self) -> str:
@@ -80,26 +141,57 @@ class QdrantBackend(VectorStoreBackend):
         """The underlying client, for services that already depend on it."""
         return self._client
 
+    @property
+    def owns_client(self) -> bool:
+        """Whether this backend constructed the client and is responsible for closing it."""
+        return self._owns_client
+
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
             backend=self.name,
-            version=QDRANT_VERSION,
+            version=ADAPTER_VERSION,
             dense_search=True,
             metadata_filtering=True,
             crud=True,
             get_by_ids_with_vectors=True,
             batch_interface=True,
-            partial_update=True,
-            sparse_vectors=True,
-            hybrid_search=True,
-            full_text_search=True,
-            quantization=True,
+            # Adapter-exposed optional capabilities: none implemented yet. The
+            # Qdrant features below are provider-native and reported separately,
+            # never negotiated through the portable contract.
+            partial_update=False,
+            sparse_vectors=False,
+            hybrid_search=False,
+            full_text_search=False,
+            quantization=False,
             advanced_ranking=False,
-            distributed_search=True,
-            replication=True,
+            distributed_search=False,
+            replication=False,
             dimensions=REQUIRED_EMBEDDING_DIMENSIONS,
             distance="cosine",
+            client_version=QDRANT_CLIENT_VERSION,
+            server_version="unknown",
+            native_capabilities=dict(_QDRANT_NATIVE_CAPABILITIES),
+            notes=(_QDRANT_NATIVE_NOTE,),
         )
+
+    def tuning_mappings(self) -> dict[str, dict[str, object]]:
+        """Implemented Qdrant tuning mappings, keyed by profile name.
+
+        Empty until a profile has been benchmarked against the deployed Qdrant
+        version, so selecting ``native_tuned`` fails clearly rather than
+        silently doing nothing.
+        """
+        return {}
+
+    def apply_tuning(self, knobs: dict[str, object]) -> None:
+        """Apply validated Qdrant tuning knobs; reject keys the backend does not know."""
+        unknown = set(knobs) - _QDRANT_TUNABLE_KEYS
+        if unknown:
+            raise CapabilityError(
+                f"Unknown Qdrant tuning knobs: {', '.join(sorted(unknown))}",
+                stage="config",
+            )
+        self._tuning_knobs = dict(knobs)
 
     async def initialize(self) -> None:
         """Idempotent: the client is constructed eagerly and needs no handshake."""
@@ -327,8 +419,10 @@ class QdrantBackend(VectorStoreBackend):
         }
 
     async def close(self) -> None:
-        await self._client.close()
-        logger.info("Qdrant client closed")
+        """Close the client only when this backend owns it; a caller's client stays open."""
+        if self._owns_client:
+            await self._client.close()
+            logger.info("Qdrant client closed")
 
     async def check(self) -> dict[str, object]:
         """Compatibility alias for :meth:`health`, satisfying ``Checkable``."""
@@ -338,13 +432,13 @@ class QdrantBackend(VectorStoreBackend):
 def as_backend(client: AsyncQdrantClient, collections: tuple[str, ...] = ()) -> QdrantBackend:
     """Wrap an existing Qdrant client in the backend contract without a new client.
 
-    Existing callers that already hold an ``AsyncQdrantClient`` — including test
-    doubles — keep working unchanged while gaining access to the provider-
-    independent contract.
+    The supplied client is passed through the constructor, so exactly one client
+    exists and no throwaway client is constructed. The backend does not own the
+    client: :meth:`QdrantBackend.close` leaves it open for the caller. Existing
+    callers that already hold an ``AsyncQdrantClient`` — including test doubles —
+    keep working unchanged while gaining access to the portable contract.
     """
-    backend = QdrantBackend(url="", collections=collections)
-    backend._client = client
-    return backend
+    return QdrantBackend(url="", api_key=None, collections=collections, client=client)
 
 
 def _resolve_distance(distance: Distance) -> qm.Distance:
@@ -418,8 +512,10 @@ async def _ensure_qdrant_collection(
 
 
 __all__ = [
+    "ADAPTER_VERSION",
     "PAYLOAD_INDEX_FIELDS",
-    "QDRANT_VERSION",
+    "QDRANT_CLIENT_VERSION",
     "UUID_PAYLOAD_FIELDS",
     "QdrantBackend",
+    "as_backend",
 ]

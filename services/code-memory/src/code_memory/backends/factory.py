@@ -6,16 +6,19 @@ are checked here, before the deployment starts, so a backend that cannot satisfy
 the portable contract fails validation instead of downgrading at runtime.
 """
 
+import logging
 from typing import TYPE_CHECKING
 
 from code_memory.backends.base import VectorStoreBackend
 from code_memory.backends.capabilities import MANDATORY_CAPABILITIES
 from code_memory.backends.errors import ConfigError
 from code_memory.backends.qdrant import QdrantBackend
-from code_memory.backends.tuning import ConfigMode, TuningProfile, resolve_profile
+from code_memory.backends.tuning import ConfigMode, TuningProfile, TuningReport, resolve_profile
 
 if TYPE_CHECKING:
     from code_memory.config.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_BACKENDS: tuple[str, ...] = ("qdrant",)
 
@@ -46,7 +49,8 @@ def create_backend(settings: Settings) -> VectorStoreBackend:
         raise ConfigError(f"No adapter for vector backend {backend_name!r}", stage="config")
 
     _validate_capabilities(backend)
-    _apply_tuning(backend, profile)
+    backend.tuning_report = _apply_tuning(backend, profile)
+    logger.info("Vector backend tuning resolved: %s", backend.tuning_report.as_dict())
     return backend
 
 
@@ -60,20 +64,55 @@ def _validate_capabilities(backend: VectorStoreBackend) -> None:
         )
 
 
-def _apply_tuning(backend: VectorStoreBackend, profile: TuningProfile) -> None:
-    """Attach the selected tuning profile to the backend when it is native_tuned.
+def _apply_tuning(backend: VectorStoreBackend, profile: TuningProfile) -> TuningReport:
+    """Resolve the selected tuning profile into applied settings.
 
-    In ``compatibility`` mode no backend-specific parameters are applied, so the
-    deployment behaves identically on any compliant backend.
+    ``compatibility`` applies nothing and reports it. ``native_tuned`` applies
+    the backend's implemented mapping for the profile, or fails clearly when the
+    profile has no implemented mapping — it never silently does nothing.
     """
-    if profile.mode == "native_tuned" and profile.knobs:
-        setter = getattr(backend, "apply_tuning", None)
-        if setter is None:
-            raise ConfigError(
-                f"Backend {backend.name!r} does not accept tuning parameters",
-                stage="config",
-            )
-        setter(profile.knobs)
+    mappings = backend.tuning_mappings()
+    implemented = mappings.get(profile.name)
+
+    if profile.mode == "compatibility":
+        return TuningReport(
+            requested_profile=profile.name,
+            mode="compatibility",
+            applied=False,
+            effective_settings={},
+            unsupported_settings=_unsupported_settings(profile, mappings),
+        )
+
+    if not implemented:
+        raise ConfigError(
+            f"Tuning profile {profile.name!r} has no implemented mapping for backend "
+            f"{backend.name!r}; native_tuned mode cannot silently no-op. Add a "
+            f"benchmarked mapping or select compatibility mode.",
+            stage="config",
+        )
+
+    setter = getattr(backend, "apply_tuning", None)
+    if setter is None:
+        raise ConfigError(
+            f"Backend {backend.name!r} does not accept tuning parameters",
+            stage="config",
+        )
+    setter(dict(implemented))
+    return TuningReport(
+        requested_profile=profile.name,
+        mode="native_tuned",
+        applied=True,
+        effective_settings=dict(implemented),
+        unsupported_settings=_unsupported_settings(profile, mappings),
+    )
+
+
+def _unsupported_settings(
+    profile: TuningProfile, mappings: dict[str, dict[str, object]]
+) -> tuple[str, ...]:
+    """Profile knobs the backend's implemented mapping does not cover."""
+    implemented = mappings.get(profile.name, {})
+    return tuple(sorted(set(profile.knobs) - set(implemented)))
 
 
 def available_backends() -> tuple[str, ...]:

@@ -34,13 +34,14 @@ from code_memory.backends.factory import (
     available_backends,
     create_backend,
 )
-from code_memory.backends.qdrant import QdrantBackend
+from code_memory.backends.qdrant import QdrantBackend, as_backend
 from code_memory.backends.tuning import (
     CONFIG_MODES,
     PROFILE_INTENT,
     TUNING_PROFILES,
     ConfigMode,
     TuningProfile,
+    TuningReport,
     resolve_profile,
 )
 
@@ -68,10 +69,12 @@ __all__ = [
     "SearchHit",
     "SyncError",
     "TuningProfile",
+    "TuningReport",
     "VectorPoint",
     "VectorRecord",
     "VectorStoreBackend",
     "VectorStoreError",
+    "as_backend",
     "available_backends",
     "create_backend",
     "resolve_profile",

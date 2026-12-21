@@ -1,22 +1,27 @@
 """Contract conformance, capability, and configuration tests for vector backends."""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from code_memory.backends import (
     MANDATORY_CAPABILITIES,
+    OPTIONAL_CAPABILITIES,
     SUPPORTED_BACKENDS,
     BackendCapabilities,
+    CapabilityError,
     ConfigError,
     Filter,
     FilterCondition,
     QdrantBackend,
     VectorStoreBackend,
+    as_backend,
     available_backends,
     create_backend,
     resolve_profile,
 )
+from code_memory.backends import qdrant as qdrant_module
+from code_memory.backends.factory import _apply_tuning
 from code_memory.backends.tuning import (
     CONFIG_MODES,
     PROFILE_INTENT,
@@ -230,3 +235,137 @@ class TestFilterTranslation:
     def test_filter_holds_conditions(self) -> None:
         filt = Filter(must=(FilterCondition(key="project_id", value="abc"),))
         assert len(filt.must) == 1
+
+
+class TestClientOwnership:
+    """Only the backend that constructed the client is responsible for closing it."""
+
+    def test_as_backend_does_not_construct_second_client(self) -> None:
+        client = AsyncMock()
+        with patch.object(qdrant_module, "AsyncQdrantClient") as mock_cls:
+            backend = qdrant_module.as_backend(client, collections=("code_chunks",))
+        mock_cls.assert_not_called()
+        assert backend.client is client
+        assert backend.owns_client is False
+
+    def test_normal_construction_constructs_and_owns_client(self) -> None:
+        with patch.object(qdrant_module, "AsyncQdrantClient") as mock_cls:
+            backend = qdrant_module.QdrantBackend(url="http://localhost:6333")
+        mock_cls.assert_called_once()
+        assert backend.owns_client is True
+
+    async def test_close_leaves_wrapped_client_open(self) -> None:
+        client = AsyncMock()
+        backend = as_backend(client)
+        assert backend.owns_client is False
+        await backend.close()
+        client.close.assert_not_called()
+
+    async def test_close_closes_owned_client(self) -> None:
+        fake_client = AsyncMock()
+        with patch.object(qdrant_module, "AsyncQdrantClient", return_value=fake_client):
+            backend = qdrant_module.QdrantBackend(url="http://localhost:6333")
+        assert backend.owns_client is True
+        await backend.close()
+        fake_client.close.assert_awaited_once()
+
+
+class TestCapabilitySemantics:
+    """Adapter-exposed capabilities are honest; native features are informational."""
+
+    def test_optional_capabilities_not_exposed_by_adapter(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities()
+        for name in OPTIONAL_CAPABILITIES:
+            assert caps.supports(name) is False
+
+    def test_native_capabilities_are_informational(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities()
+        assert caps.native_support("hybrid_search") is True
+        assert caps.supports("hybrid_search") is False
+        assert caps.native_support("advanced_ranking") is False
+
+    def test_native_capability_does_not_satisfy_support(self) -> None:
+        caps = BackendCapabilities(
+            backend="test", version="0.0", native_capabilities={"hybrid_search": True}
+        )
+        assert caps.supports("hybrid_search") is False
+        assert caps.native_support("hybrid_search") is True
+
+    def test_exposed_capability_satisfies_support(self) -> None:
+        caps = BackendCapabilities(backend="test", version="0.0", hybrid_search=True)
+        assert caps.supports("hybrid_search") is True
+
+
+class TestVersionProvenance:
+    """Reported versions are unambiguous about adapter, client, and server."""
+
+    def test_adapter_version_is_not_hardcoded_qdrant_version(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities()
+        assert caps.version == qdrant_module.ADAPTER_VERSION
+        assert caps.version != "1.20"
+
+    def test_client_version_is_detected_from_installed_package(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities()
+        assert caps.client_version == qdrant_module.QDRANT_CLIENT_VERSION
+        assert caps.client_version != "unknown"
+
+    def test_server_version_is_unknown_without_a_connection(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities()
+        assert caps.server_version == "unknown"
+
+    def test_as_dict_reports_provenance_fields(self) -> None:
+        caps = QdrantBackend(url="http://localhost:6333").capabilities().as_dict()
+        assert "client_version" in caps
+        assert "server_version" in caps
+        assert "native_capabilities" in caps
+        assert caps["version"] == qdrant_module.ADAPTER_VERSION
+
+
+class TestTuningReport:
+    """Tuning resolves to an explicit report; native_tuned never silently no-ops."""
+
+    def test_compatibility_mode_reports_not_applied(self) -> None:
+        backend = QdrantBackend(url="http://localhost:6333")
+        report = _apply_tuning(backend, resolve_profile("balanced", "compatibility"))
+        assert report.applied is False
+        assert report.mode == "compatibility"
+        assert report.effective_settings == {}
+
+    def test_native_tuned_without_mapping_fails_clearly(self) -> None:
+        backend = QdrantBackend(url="http://localhost:6333")
+        with pytest.raises(ConfigError):
+            _apply_tuning(backend, resolve_profile("low_latency", "native_tuned"))
+
+    def test_native_tuned_applies_implemented_mapping(self) -> None:
+        backend = MagicMock()
+        backend.name = "qdrant"
+        backend.tuning_mappings.return_value = {"high_recall": {"hnsw_ef": 128}}
+        backend.apply_tuning = MagicMock()
+        report = _apply_tuning(backend, resolve_profile("high_recall", "native_tuned"))
+        assert report.applied is True
+        assert report.mode == "native_tuned"
+        assert report.effective_settings == {"hnsw_ef": 128}
+        backend.apply_tuning.assert_called_once_with({"hnsw_ef": 128})
+
+    def test_apply_tuning_rejects_unknown_knobs(self) -> None:
+        backend = QdrantBackend(url="http://localhost:6333")
+        with pytest.raises(CapabilityError):
+            backend.apply_tuning({"not_a_real_knob": 1})
+
+    def test_apply_tuning_accepts_known_knobs(self) -> None:
+        backend = QdrantBackend(url="http://localhost:6333")
+        backend.apply_tuning({"hnsw_ef": 128})
+        assert backend._tuning_knobs == {"hnsw_ef": 128}
+
+    def test_create_backend_compat_reports_not_applied(self) -> None:
+        backend = create_backend(_settings())
+        assert backend.tuning_report is not None
+        assert backend.tuning_report.applied is False
+        assert backend.tuning_report.mode == "compatibility"
+
+    def test_create_backend_native_tuned_without_mapping_fails(self) -> None:
+        settings = _settings(
+            vector_config_mode="native_tuned", vector_tuning_profile="low_latency"
+        )
+        with pytest.raises(ConfigError):
+            create_backend(settings)

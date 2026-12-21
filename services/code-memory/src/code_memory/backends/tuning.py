@@ -9,7 +9,9 @@ Two modes:
 
 ``native_tuned``
     The selected backend may apply its own tuning parameters. Parameters come
-    from a tuning profile and are validated before the deployment starts.
+    from a tuning profile and are validated before the deployment starts. A
+    profile with no implemented mapping for the selected backend fails clearly
+    instead of silently doing nothing.
 
 Profiles are scoped per deployment, workload, and collection — not per request.
 No profile invents Qdrant defaults that have not been measured; each profile
@@ -91,3 +93,29 @@ def resolve_profile(
     profile = TuningProfile(name=resolved, mode=mode)
     profile.validate(backend="")
     return profile
+
+
+@dataclass(frozen=True)
+class TuningReport:
+    """What tuning was actually applied, reported at startup.
+
+    ``applied`` is True only when the backend received and accepted tuning
+    parameters; a backend that received none never reports True.
+    ``unsupported_settings`` lists requested knobs the backend mapping does not
+    cover.
+    """
+
+    requested_profile: str
+    mode: ConfigMode
+    applied: bool
+    effective_settings: dict[str, object]
+    unsupported_settings: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "requested_profile": self.requested_profile,
+            "mode": self.mode,
+            "applied": self.applied,
+            "effective_settings": dict(self.effective_settings),
+            "unsupported_settings": list(self.unsupported_settings),
+        }

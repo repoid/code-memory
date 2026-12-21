@@ -20,6 +20,7 @@ from uuid import UUID
 
 from code_memory.backends.capabilities import BackendCapabilities
 from code_memory.backends.errors import CapabilityError
+from code_memory.backends.tuning import TuningReport
 
 Distance = Literal["cosine", "euclid", "dot", "manhattan"]
 
@@ -114,6 +115,9 @@ class VectorStoreBackend(ABC):
     handing the point here, and nothing rolls back on failure.
     """
 
+    #: Tuning resolution outcome, set by the factory. ``None`` until configured.
+    tuning_report: TuningReport | None = None
+
     @property
     @abstractmethod
     def name(self) -> str:
@@ -129,6 +133,14 @@ class VectorStoreBackend(ABC):
             raise CapabilityError(
                 f"Backend {self.name!r} does not support mandatory capability {capability!r}"
             )
+
+    def tuning_mappings(self) -> dict[str, dict[str, object]]:
+        """Implemented tuning profile-name to knob mappings for this backend.
+
+        An empty result means no profile has been measured for this backend, so
+        selecting ``native_tuned`` fails clearly instead of silently no-oping.
+        """
+        return {}
 
     @abstractmethod
     async def initialize(self) -> None:
