@@ -1,0 +1,571 @@
+# Code Memory Platform Evolution Plan
+
+**Status:** Design proposal — no implementation, no runtime changes.
+**Date:** 2026-12-21
+**Scope:** Architecture evolution for an independent Dashboard, an independent Rust Core, semantic
+chunking, async/incremental indexing, retrieval efficiency, multiple providers, identity/tenancy,
+deployment bundles, multi-user/multi-branch operation, and optional multi-Core orchestration.
+**Companion:** [platform-evolution-owner-decisions.md](platform-evolution-owner-decisions.md) —
+individually answerable decisions, roadmap matrix, and explicit conflicts. This plan proposes; it
+does not approve.
+
+---
+
+## 1. Purpose and boundaries
+
+This document describes a *target architecture* and the *path* to it. It is documentation only.
+Nothing in this plan modifies application source, tests, dependencies, migrations, schemas, Docker/
+Compose files, the database, the vector store, Kilo settings, the multi-backend assessment, the
+incremental-indexing plan, or any existing owner decision.
+
+The plan must be read together with the binding contracts it inherits:
+
+- **ADR-001** — embedding-model changes require full re-embedding ("never vector migration").
+- **ADR-002** — exactly three Qdrant collections (`code_chunks`, `agent_memories`,
+  `documentation_chunks`) with payload-based isolation.
+- **ADR-003** — application-generated UUIDv7 ids are the Qdrant point ids.
+- **ADR-004 / OQ-11** — `canonical_key` (`host/org/repo`) repository identity, globally unique,
+  one remote repository belongs to exactly one project (owner-approved 2026-12-16).
+- **ADR-005 / OQ-4** — row-level logical isolation; physical separation only if compliance requires.
+- **ADR-006** — explicit Alembic migrations; the service verifies the pinned revision and never
+  auto-applies.
+- **Incremental-indexing plan, Revision 4.3** — OD-1…OD-8 APPROVED, OD-9 DEFERRED; Stage 0/1
+  boundaries; §7.6 three-condition deletion rule.
+- **Multi-backend assessment + owner-decision review** — MBR-01…MBR-11 Proposed; UQ-1…UQ-11 open;
+  six-provider scope (Qdrant, LanceDB, Vespa, PostgreSQL/pgvector, MongoDB Vector Search,
+  Redis 8 Search).
+
+Where this plan and those documents disagree, the disagreement is recorded explicitly in §10 and
+the owner-decisions document, never silently resolved.
+
+---
+
+## 2. Verified current architecture (baseline)
+
+Facts below were verified against the repository on 2026-12-21 (git `main` @ `1ddb116`, clean
+except the untracked review document).
+
+### 2.1 Services
+
+| Component | Status | Evidence |
+| --- | --- | --- |
+| FastMCP server, 10 tools | Implemented | `services/code-memory/src/code_memory/mcp_server.py` |
+| PostgreSQL metadata store, 8 tables | Implemented | `db_models/registry.py`, `alembic/versions/0001_baseline.py` |
+| Schema compatibility gate (pinned `0001_baseline`, fail-closed) | Implemented | `database/schema.py`, `application.py` |
+| Project/repository/branch registry services | Implemented | `registry/*.py` |
+| Indexing pipeline (discovery → line-window chunking → embed → persist → sync) | Implemented | `indexing/*`, `repository_indexer.py` |
+| PG-first write path into Qqrant (embed → upsert, failure marking, mirrored delete) | Implemented | `sync/writepath.py` |
+| Qdrant collection bootstrap (3 collections, 1024 dims, Cosine, payload indexes) | Implemented | `sync/collections.py` |
+| Qdrant reconciler (Scope A/B skeleton) | **Partial** — implemented, unwired (`reconcile_interval_seconds=0`), not §7.6-equivalent | `sync/reconcile.py` |
+| Retrieval (Qdrant filter → PG hydration re-check) | Implemented | `retrieval/search.py` |
+| Agent-memory and documentation pipelines | Implemented at service layer, **not exposed via MCP** | `memory/service.py`, `documentation/*` |
+| Unsloth embedding provider (OpenAI-compatible, 1024 dims) | Implemented | `embeddings/unsloth.py`, `config/settings.py` |
+| Docker Compose stack (code-memory, postgres:19-alpine, redis:8-alpine, qdrant:latest, unsloth GPU) | Implemented | `compose.yaml` |
+
+### 2.2 MCP tool surface (10 tools)
+
+`stack_info`, `embedding_diagnostic`, `project_create`, `project_list`, `project_get`,
+`repository_register`, `repository_list`, `repository_get`, `repository_index`, `code_search`.
+Plus custom routes `/health/live` and `/health/ready`. Transport: Streamable HTTP on
+`0.0.0.0:8000` (`MCP_HOST`/`MCP_PORT`). No authN/authZ: caller-asserted project identity only
+(ownership doc Layer 1; OQ-1 open).
+
+### 2.3 Notable baseline facts relevant to this plan
+
+1. **`tree-sitter-language-pack>=0.10` is a declared dependency but unused** in `src/` and
+   `tests/`. The current chunker is pure line-window (`indexing/chunker.py`,
+   `DEFAULT_CHUNK_LINES=80`, `MAX_CHUNKS_PER_FILE=200`, `CHUNK_KIND="file"`). The dependency is
+   pre-positioned for semantic chunking (§5.3).
+2. **PostgreSQL holds no vectors.** `code_chunks` has no vector column; vectors live only in
+   Qdrant (assessment §A.4).
+3. **Embedding abstraction already exists** (`embeddings/base.py` `EmbeddingProvider` ABC:
+   `model`, `dimensions`, `embed`, `check`, `close`). Multiple providers (§5.6) extend this, not
+   replace it.
+4. **`EmbeddingProvider` is provider-agnostic but the settings pin one provider**
+   (`EMBEDDING_BASE_URL`, `EMBEDDING_MODEL=unsloth/Qwen3-Embedding-0.6B`,
+   `REQUIRED_EMBEDDING_DIMENSIONS=1024`).
+5. **No `services/dashboard` and no `services/code-memory-rs` exist.** Both are new.
+6. **Incremental-indexing Stages 0–4 are design-only.** No `active_run_id` column, no Stage 0
+   migration executed.
+7. **Redis is used only as a cache/queue in the current stack**; no Sentinel topology exists in
+   the repo. A Redis 8 Search backend (if built) is an independent deployment.
+8. **`compose.gpu.yaml` is a 35-byte fragment** adding `gpus: all` to unsloth. Deployment bundles
+   (§5.8) formalize what exists ad hoc.
+
+---
+
+## 3. Design principles
+
+1. **Additive, never destructive.** New components are added alongside the existing Python Core;
+   nothing existing is rewritten or removed by this plan.
+2. **Contracts are inherited, not reinvented.** Every component honours ADR-001…ADR-006, the
+   Rev 4.3 incremental plan, and the multi-backend MBR/UQ register.
+3. **PostgreSQL remains authoritative** for ownership, provenance, snapshot membership, and
+   content; vector stores are derived state.
+4. **The Python Core stays the reference implementation.** The Rust Core (§5.1) is a performance/
+   concurrency path, not a second source of truth.
+5. **Every owner decision is individually answerable.** No bundled approvals.
+
+---
+
+## 4. Target architecture overview
+
+```mermaid
+graph TB
+    subgraph Clients
+        IDE[IDE / Kilo / MCP clients]
+        WEB[Browser users]
+    end
+
+    subgraph Edge
+        GW[API Gateway / Reverse Proxy]
+    end
+
+    subgraph Dashboard["services/dashboard (NEW)"]
+        DASH[Dashboard UI + BFF]
+    end
+
+    subgraph CorePython["services/code-memory (EXISTING Python Core)"]
+        MCP[MCP server, 10 tools]
+        IDX[Indexing pipeline]
+        RET[Retrieval]
+        MEM[Memory / Documentation services]
+    end
+
+    subgraph CoreRust["services/code-memory-rs (NEW Rust Core)"]
+        RIPC[Rust indexing + retrieval worker]
+        RPROV[Provider adapters]
+    end
+
+    subgraph Stores
+        PG[(PostgreSQL - authoritative)]
+        QDRANT[(Qdrant - primary vector)]
+        ALT[(Alt vector backend - MBR)]
+        REDIS[(Redis cache)]
+    end
+
+    subgraph Embed
+        UNSLOTH[Unsloth embeddings]
+        VOYAGE[Voyage AI embeddings]
+    end
+
+    IDE --> GW
+    WEB --> GW
+    GW --> DASH
+    GW --> MCP
+    DASH -->|read APIs| MCP
+    DASH -->|orchestration| RIPC
+    MCP --> IDX
+    MCP --> RET
+    MCP --> MEM
+    IDX --> PG
+    IDX --> QDRANT
+    RET --> QDRANT
+    RET --> PG
+    MEM --> PG
+    MEM --> QDRANT
+    RIPC --> PG
+    RIPC --> QDRANT
+    RIPC --> ALT
+    RIPC --> RPROV
+    RPROV --> UNSLOTH
+    RPROV --> VOYAGE
+    MCP --> REDIS
+    RIPC --> REDIS
+```
+
+**Boundary rules:**
+
+- The Dashboard never writes PostgreSQL directly; it goes through the Core(s).
+- The Rust Core never owns schema; migrations stay in the Python Alembic baseline (ADR-006).
+- Both Cores share the same PostgreSQL and the same primary vector collection set (ADR-002).
+- Embedding providers are pluggable behind `EmbeddingProvider`; the active provider is a
+  deployment-time choice, not a per-request choice (preserves ADR-001).
+
+---
+
+## 5. Component specifications
+
+### 5.1 Independent Rust Core (`services/code-memory-rs`)
+
+**Purpose.** A performance- and concurrency-oriented worker for indexing and retrieval, sharing the
+existing PostgreSQL store and Qdrant collections. It does **not** replace the Python Core; it
+runs alongside it (multi-Core orchestration, §5.10).
+
+**Proposed responsibilities:**
+
+- High-throughput chunk embedding dispatch and Qdrant upsert (the hot path today bounded by
+  `INDEXING_WORKERS=1`).
+- Incremental-indexing execution per Rev 4.3 (Stage 1+), using PG-authoritative snapshot
+  membership (§5.4).
+- Provider adapters for vector backends beyond Qdrant (MBR-01…MBR-11) behind a
+  `VectorBackend` trait mirroring the assessment's §B module table.
+- Retrieval fan-out: parallel query embedding + multi-collection search, with PG hydration
+  re-check identical to `retrieval/search.py`.
+
+**What it must NOT do:**
+
+- Own migrations or schema (ADR-006).
+- Introduce a second canonical identity scheme (ADR-004 / OQ-11 unchanged).
+- Change the three-collection contract (ADR-002) unless the owner approves MBR decisions.
+- Decide embedding model per request (ADR-001).
+
+**Interface.** Rust Core exposes a gRPC/HTTP worker API consumed by the Python Core and the
+Dashboard BFF. The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP
+clients.
+
+**Open decision:** whether the Rust Core is introduced at all, and if so whether it is
+performance-only or eventually supersedes the Python indexing path. See owner-decisions PD-1.
+
+### 5.2 Independent Dashboard (`services/dashboard`)
+
+**Purpose.** A user-facing web surface for projects, repositories, indexing runs, search, memory,
+and documentation — plus operational visibility (health, schema state, reconciliation status).
+
+**Proposed stack.** Independent service directory; server-rendered or SPA frontend + a
+backend-for-frontend (BFF) that calls the existing MCP tools and, later, the Rust Core worker API.
+No direct PostgreSQL access from the frontend.
+
+**Relationship to the existing service.** The Dashboard is a *client* of the Core, not a fork. It
+reuses the 10 MCP tools via Streamable HTTP and adds read-only operational endpoints derived from
+`/health/ready` and `stack_info`.
+
+**AuthN dependency.** The Dashboard needs an authentication layer because OQ-1 (session
+authentication) is open and today every operation trusts a caller-asserted `project_id`. The
+Dashboard cannot ship user accounts without resolving OQ-1. See owner-decisions PD-4.
+
+**Open decision:** Dashboard authentication model and whether the Dashboard is user-facing
+(team-facing) or operator-facing (admin). See owner-decisions PD-3, PD-4.
+
+### 5.3 Semantic chunking
+
+**Current state.** Pure line-window chunking (`indexing/chunker.py`), 80 lines, cap 200/file,
+`CHUNK_KIND="file"`, embed text prefixed with a `file:start-end` location header. Deterministic:
+same commit → same chunks → stable reconciliation.
+
+**Proposal.** Introduce symbol-aware semantic chunking using the already-declared
+`tree-sitter-language-pack` dependency:
+
+- Parse each file with the language pack; split on top-level symbols (functions, classes,
+  methods) with a max-size fallback to the current line-window chunker.
+- Preserve the determinism invariant: chunk boundaries derive from content + grammar, never from
+  runtime state, so re-indexing the same commit reproduces the same chunks (data-model.md §5).
+- Preserve byte-exact `content` per chunk so the SHA-256 `content_hash` stays verifiable
+  (uuid-qdrant-contract.md §3 step 2).
+- Keep `CHUNK_KIND` extensible: `"file"` (today) vs `"symbol"` (new). Retrieval does not change;
+  only chunk granularity does.
+
+**Constraint inherited.** ADR-001: changing the chunking strategy changes embeddings, so a
+chunker upgrade is a **re-embedding event**, not an in-place migration. This must be an owner-
+approved phase, not a silent default. See owner-decisions PD-5.
+
+**Open decision:** adopt semantic chunking now or after incremental-indexing Stage 1. See
+owner-decisions PD-5.
+
+### 5.4 Async / incremental indexing integration
+
+The incremental-indexing plan (Revision 4.3) is the authoritative design and is **not modified**
+here. This plan only describes how the new components *use* it.
+
+- **Stage 0 (read-only)** stays as designed: snapshot eligibility (§3.4), failed-never-succeeded
+  activation (§3.6), explicit activation (§3.7), no `active_run_id` column yet.
+- **Stage 1** introduces the active-snapshot pointer and membership tables; the Rust Core (§5.1)
+  is the natural executor for Git-ancestry incremental indexing (§4.5) because it can run
+  `git merge-base --is-ancestor` checks and parallel embed dispatch without the Python GIL
+  constraint.
+- **§7.6 three-condition deletion rule** (id absent from expected set **and** no `code_chunks`
+  row **and** payload scope matches) is implemented in the Rust Core reconciler and replaces the
+  unwired `sync/reconcile.py` skeleton at Stage 1. The skeleton is not deleted; it is superseded.
+- **OD-1…OD-8** binding decisions carry over unchanged. OD-9 (no Qdrant `run_id` payload field)
+  remains DEFERRED.
+
+**Dependency:** incremental Stage 0 migration needs its own owner approval (OD-7). The Rust Core
+work that depends on Stage 1 cannot start until Stage 0 is approved and executed. See
+owner-decisions PD-6.
+
+### 5.5 Retrieval efficiency
+
+**Current state.** `retrieval/search.py`: embed query → Qdrant `query_points` with payload
+`must` filters → resolve every UUID through PostgreSQL → drop out-of-scope hits.
+`DEFAULT_SEARCH_LIMIT=10`, validated `1..MAX_SEARCH_LIMIT`. No implicit cross-project fallback.
+
+**Proposal (additive, no contract change):**
+
+- **Query caching.** Cache query embeddings keyed by `(provider, model, query_text)` in Redis with
+  a short TTL, to avoid re-embedding identical queries. Redis is already in the stack; this uses
+  it as a cache only, never as a vector store.
+- **Parallel multi-collection retrieval.** For cross-scope queries (future), fan out to the three
+  collections concurrently and merge-ranked; today each search is single-collection.
+- **PG hydration stays authoritative.** No change to the resolve-through-PG re-check; it is the
+  isolation guarantee (ownership doc Layer 1–3).
+- **Optional FTS.** OQ-7 proposes `tsvector`+GIN later; this plan keeps it as a future additive
+  option, not a current change.
+
+**Constraint.** Retrieval never falls back to another project's scope (ownership doc §Layer 1).
+Any efficiency work must preserve that.
+
+### 5.6 Multiple providers
+
+Two provider axes exist; this plan separates them.
+
+**Embedding providers** (behind `EmbeddingProvider`, `embeddings/base.py`):
+
+- Today: Unsloth (OpenAI-compatible, `unsloth/Qwen3-Embedding-0.6B`, 1024 dims).
+- Proposed additions: **Voyage AI** (the embedding provider; Anthropic has **no** embedding API —
+  this is a standing constraint). Any new provider must expose 1024 dims or trigger an ADR-001
+  re-embedding event.
+- Provider selection is deployment-time (`EMBEDDING_BASE_URL`/`EMBEDDING_MODEL`), never
+  per-request, so ADR-001 holds.
+
+**Vector backends** (per the multi-backend assessment, MBR-01…MBR-11 Proposed):
+
+- Primary: Qdrant (existing).
+- Proposed alternatives: LanceDB, Vespa, PostgreSQL/pgvector, MongoDB Vector Search,
+  Redis 8 Search — six-provider scope retained.
+- Each backend must honour ADR-002 (three logical collections), ADR-003 (UUIDv7 point ids), and
+  the payload scope contract (uuid-qdrant-contract.md §2).
+- **pgvector** would change ADR-002's "pgvector out of scope" rejection row — an explicit conflict
+  recorded in §10 and owner-decisions.
+- **Redis 8 Search** is AGPLv3; its licensing posture is an open MBR question. If built, it is an
+  independent deployment; the existing Compose `redis:8-alpine` and the owner's external Sentinel
+  infrastructure are not reused, modified, or reconfigured. No Sentinel topology exists in the repo.
+
+**Open decisions:** which embedding providers to add, and which vector backends to pursue. See
+owner-decisions PD-7, PD-8, and the MBR/UQ register.
+
+### 5.7 Identity and tenancy model
+
+**Identity (unchanged):** ADR-004 `canonical_key` (`host/org/repo`), globally unique
+(OQ-11 owner-approved). Path is metadata. `local:` prefix reserved (OQ-9 local-only scheme open).
+
+**Tenancy (unchanged today, extended in design):**
+
+- ADR-005 / OQ-4: row-level logical isolation. Owner may escalate to per-project schemas only if
+  compliance requires.
+- Ownership layers 1–4 (ownership-and-isolation.md) are unchanged: caller-asserted context,
+  Qdrant payload filters, DB constraints, tests.
+
+**Multi-user extension (new):** Today there is no authN; `project_id` is caller-asserted. The
+evolution adds an **identity layer** between the client and the Core:
+
+- AuthN (session/token) binds the caller to an authenticated identity.
+- AuthZ maps identity → permitted projects/repositories (the ownership lattice).
+- This resolves OQ-1 (session scope cryptographic binding) and enables the Dashboard (§5.2) and
+  multi-user operation (§5.9).
+
+**Constraint:** the identity layer is additive; it does not change the eight-table schema or the
+ownership lattice. It sits at the edge (gateway/dashboard), not inside the Core's data model.
+
+### 5.8 Deployment bundles
+
+**Current state.** `compose.yaml` (5 services) + `compose.gpu.yaml` (35-byte GPU fragment) +
+`.env` + `setup.sh`. `setup.sh` writes `WORKSPACE_ROOT` as `${HOME}/.workspace`.
+
+**Proposal.** Formalize deployment bundles as versioned, named configurations:
+
+| Bundle | Contents | Purpose |
+| --- | --- | --- |
+| `bundle-minimal` | code-memory + postgres + qdrant (+ embedding provider URL) | Single-user local, no GPU |
+| `bundle-gpu` | bundle-minimal + unsloth GPU (today's `compose.gpu.yaml`) | Local GPU embeddings |
+| `bundle-team` | + dashboard + rust core + auth gateway | Multi-user team deployment |
+| `bundle-prod` | + external PG/Qdrant, no compose volumes | Production, operator-managed stores |
+
+Bundles are additive overlays on the existing Compose files; they do not replace them. Each bundle
+declares which `.env` keys it requires (names only, no secrets in repo).
+
+**Constraint:** bundles do not change the Redis independent-deployment rule (§5.6) or the
+Sentinel-non-reuse rule.
+
+### 5.9 Multi-user / multi-branch operation
+
+**Multi-user:** requires the identity layer (§5.7) and the Dashboard (§5.2). Until authN lands,
+the system is single-tenant-by-convention (caller-asserted `project_id`).
+
+**Multi-branch:** the current indexing pipeline records one named branch per run and rejects
+detached HEAD (`repository_index` docstring; OD-4). Multiple branches per repository are already
+supported at the data model (`repository_branches`). Multi-branch operation in the evolution means:
+
+- Concurrent indexing of multiple branches of one repository (Rust Core parallelism, §5.1).
+- Per-branch retrieval scope already exists (`code_search` accepts `branch`).
+- Historical branch search (Rev 4.3 historical search) remains design-only.
+
+**Constraint:** OD-4 (reject detached-HEAD indexing initially) and OD-5 (same-commit re-index is a
+no-op unless forced) carry over.
+
+### 5.10 Optional multi-Core orchestration
+
+**Purpose.** Run the Python Core and the Rust Core together, each doing what it is best at:
+Python for MCP surface + registry + memory/documentation; Rust for high-throughput indexing +
+retrieval fan-out + non-Qdrant backends.
+
+**Orchestration model:**
+
+- A coordinator (in the gateway or a small orchestrator service) dispatches indexing/retrieval
+  jobs to the appropriate Core.
+- Both Cores share PostgreSQL and Qdrant; no Core owns schema.
+- The MCP surface is unchanged; orchestration is invisible to clients.
+
+**Open decision:** whether multi-Core orchestration is in scope for this evolution or a later
+phase. See owner-decisions PD-2.
+
+---
+
+## 6. Data flows
+
+### 6.1 Indexing flow (today → target)
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant P as Python Core
+    participant R as Rust Core (new)
+    participant PG as PostgreSQL
+    participant V as Vector backend
+
+    C->>P: repository_index(project, repo, branch)
+    P->>PG: create run (authoritative)
+    P->>P: discover + chunk (line-window today)
+    P->>R: dispatch embed/upsert jobs (target)
+    R->>V: upsert vectors (payload scope)
+    R->>PG: mark sync result
+    P->>PG: finalize run status
+    Note over P,V: On vector failure: run=failed, rows intact (§7.6 reconciliation later)
+```
+
+### 6.2 Retrieval flow (unchanged contract)
+
+```mermaid
+sequenceDiagram
+    participant C as MCP client
+    participant P as Python Core
+    participant V as Vector backend
+    participant PG as PostgreSQL
+
+    C->>P: code_search(project, query, scope)
+    P->>P: embed query (provider)
+    P->>V: query_points (must: scope filters)
+    V-->>P: ranked UUIDs
+    P->>PG: resolve + re-check scope
+    PG-->>P: authoritative rows
+    P-->>C: search results
+```
+
+### 6.3 Memory / documentation flow (service layer exists, MCP exposure pending)
+
+`memory/service.py` and `documentation/*` are implemented and tested but not exposed via MCP tools.
+The evolution exposes them through new MCP tools and the Dashboard, reusing the same
+`QdrantSyncService` write path and the same three-collection contract.
+
+---
+
+## 7. API and provider contracts
+
+### 7.1 MCP tool surface (existing, extended additively)
+
+Existing 10 tools unchanged. Proposed additive tools (future phases, each owner-approved):
+
+- `memory_create` / `memory_search` / `memory_sweep` (expose `memory/service.py`).
+- `document_source_create` / `document_search` (expose `documentation/*`).
+- `reconciliation_status` (expose reconciler state once wired).
+
+### 7.2 Embedding provider contract (`embeddings/base.py`)
+
+`EmbeddingProvider` ABC unchanged. New providers implement `model`, `dimensions`, `embed`,
+`check`, `close`. Dimension must equal `REQUIRED_EMBEDDING_DIMENSIONS` (1024) or trigger ADR-001
+re-embedding. Anthropic has no embedding API; Voyage AI is the embedding provider.
+
+### 7.3 Vector backend contract (assessment §B)
+
+Each backend implements the provider-independent reconciliation contract (Scope A/B, §7.6
+semantics), payload scope fields (uuid-qdrant-contract.md §2), and UUIDv7 point ids (ADR-003).
+The Rust Core's `VectorBackend` trait mirrors this.
+
+### 7.4 Rust Core worker API
+
+gRPC/HTTP job API: `index_job`, `retrieval_job`, `reconcile_job`. Idempotent, PG-authoritative,
+no schema ownership.
+
+---
+
+## 8. Implementation phases
+
+Phases are ordered by dependency. Each phase is **proposed**, not approved; each requires the
+owner decisions listed.
+
+| Phase | Name | Depends on | Owner decisions | Acceptance criteria |
+| --- | --- | --- | --- | --- |
+| **P0** | Identity/auth layer | — | PD-4 (OQ-1) | AuthN binds caller; AuthZ maps identity→projects; existing tools unchanged |
+| **P1** | Dashboard (read-only) | P0 | PD-3, PD-4 | Dashboard shows projects/repos/runs/search read-only; no direct PG |
+| **P2** | Semantic chunking | — | PD-5 | tree-sitter symbol chunks; determinism preserved; ADR-001 re-embedding event approved |
+| **P3** | Incremental Stage 0 | — | PD-6 (OD-7) | Stage 0 migration executed; read-only; no `active_run_id` yet |
+| **P4** | Rust Core (perf path) | P3 | PD-1, PD-2 | Rust worker executes embed/upsert fan-out; Python Core unchanged in behavior |
+| **P5** | Incremental Stage 1 + reconciler §7.6 | P3, P4 | PD-6 | Active-snapshot pointer; §7.6 three-condition rule; skeleton superseded |
+| **P6** | Multiple providers | P2, P4 | PD-7, PD-8 | Voyage AI embedding provider; vector backend per MBR approval |
+| **P7** | Multi-Core orchestration | P4, P5 | PD-2 | Coordinator dispatches jobs; MCP surface unchanged |
+| **P8** | Deployment bundles | P1, P4 | PD-9 | Versioned bundles; additive overlays; `.env` names-only |
+
+**Critical path:** P0 → P1 (Dashboard needs auth). P3 → P4 → P5 (Rust Core needs Stage 0/1).
+P2 (semantic chunking) is independent but triggers ADR-001 re-embedding.
+
+---
+
+## 9. Risks and alternatives
+
+| Risk | Likelihood | Mitigation |
+| --- | --- | --- |
+| Two Cores diverge in behavior | Medium | Rust Core is performance-only; Python Core stays reference; contract tests shared |
+| Dashboard exposes unauthenticated data | Medium | P0 auth layer before P1 Dashboard ships |
+| Semantic chunking breaks reconciliation determinism | Low | Grammar-derived boundaries; same-commit → same-chunks invariant tested |
+| ADR-001 re-embedding cost on provider/chunker change | Low | Batched, rate-limited backfill; owner-approved as explicit event |
+| Multi-backend complexity exceeds need | Medium | Start with Qdrant only; add backends per MBR approval |
+| Rust Core adoption is premature | Medium | PD-1 gates it; Python Core remains fully functional without it |
+
+**Alternatives considered:**
+
+- *Replace Python Core with Rust entirely* — rejected; additive is lower-risk and preserves the
+  tested MCP surface.
+- *Dashboard writes PG directly* — rejected; preserves PG-authoritative and Core boundary.
+- *Per-request embedding provider* — rejected; violates ADR-001 determinism.
+- *Semantic chunking without tree-sitter* — rejected; the dependency is already declared.
+
+---
+
+## 10. Explicit conflicts with existing documents
+
+These are recorded, not resolved. Resolution lives in the owner-decisions document.
+
+1. **ADR-002 "pgvector out of scope" vs pgvector as a proposed backend (§5.6).** The assessment
+   proposes pgvector; ADR-002's rejected-alternatives row excludes it. Conflict requires owner
+   decision (PD-8).
+2. **ADR-001 full re-embedding vs semantic chunking (§5.3).** Changing chunking changes embeddings;
+   ADR-001 says never migrate vectors. Adopting semantic chunking is a re-embedding event (PD-5).
+3. **OQ-1 session authN deferred vs Dashboard needs auth (§5.2, §5.7).** The Dashboard cannot ship
+   user accounts while OQ-1 is open. PD-4 resolves.
+4. **OQ-4 logical isolation vs multi-user hard tenancy (§5.7, §5.9).** Multi-user operation may
+   pressure physical separation. Owner decision required.
+5. **Existing reconciler skeleton vs §7.6 contract (§5.4).** `sync/reconcile.py` is not
+   §7.6-equivalent and is unwired. Stage 1 supersedes it; it is not deleted.
+6. **ADR-004/OQ-11 global canonical uniqueness vs multi-Core identity (§5.1).** The Rust Core must
+   not introduce a second identity scheme; OQ-11 holds across Cores.
+7. **Compose Redis cache vs Redis 8 Search backend (§5.6).** The existing Compose Redis is a
+   cache; a Redis 8 Search backend is an independent deployment. They are not the same instance.
+
+---
+
+## 11. What this plan does NOT do
+
+- No application source or test changes.
+- No new `services/dashboard` or `services/code-memory-rs` directories (design only).
+- No dependency additions (tree-sitter is already declared).
+- No migration or schema changes (Stage 0 migration is proposed, not executed).
+- No database or vector-store content changes.
+- No Docker/Compose/runtime changes.
+- No indexing/re-indexing/reconciliation/migrations run.
+- No Kilo settings changes.
+- No changes to the multi-backend assessment, the incremental-indexing plan, or any existing
+  owner decision.
+- No staging, committing, or pushing.
+
+---
+
+*End of platform-evolution-plan.md*
