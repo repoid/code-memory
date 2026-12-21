@@ -8,11 +8,11 @@ Docker, or vector data is changed by this document.
 
 **Date.** 2026-12-21.
 
-**Baseline.** `main` @ `a9a41bb5a6e6adf066cea170273326d74d5755e2` (clean tree; `origin/main` matches).
-The vector-backend abstraction landed in `7df73fc` and was hardened in `d8ea78e`; the architecture was
-aligned to the verified implementation in `a9a41bb`. The portable contract, the Qdrant adapter behind
-it, capability negotiation, and both configuration modes are implemented. The live application path
-still bypasses the contract.
+**Baseline.** This revision addresses `main` @ `1ecf7ba58a870181944e45b66c82f4601f8644d0` (clean tree;
+`origin/main` matches) — the commit that introduced this plan. The vector-backend abstraction landed in
+`7df73fc` and was hardened in `d8ea78e`; the architecture was aligned to the verified implementation in
+`a9a41bb`. The portable contract, the Qdrant adapter behind it, capability negotiation, and both
+configuration modes are implemented. The live application path still bypasses the contract.
 
 **Source documents.**
 `vector-backend-compatibility-and-tuning.md` (§8.1.1 implementation layers),
@@ -134,7 +134,7 @@ Each live operation is classified into exactly one of five categories:
 | 13 | Filter OR / NOT across keys | B | `Filter` is a conjunction only (`must`); no OR/NOT. Scope isolation does not need them today; record as a semantic limitation, extend only if a consumer requires it |
 | 14 | Empty-result vs missing-record | A | `search()` returns `[]` for no matches; `get_by_ids()` returns `[]` for unknown ids |
 | 15 | Payload projection (`with_payload`) | A | `search(with_payload=…)` and `get_by_ids(with_vectors=…)` express it |
-| 16 | Consistency / visibility model | B | Contract guarantees are documented (`base.py:109-116`) but the live path must not assume Qdrant's synchronous visibility when a backend differs; report, never disguise |
+| 16 | Consistency / visibility model | B | The contract is **silent** on consistency today. `base.py:109-116` documents PostgreSQL authority and the PG-first write ordering, not a visibility guarantee. The live path must not assume Qdrant's synchronous visibility when a backend differs; report, never disguise. See §4.6 for the proposed minimum guarantee |
 | 17 | Timeout / retry / cancellation | B | Startup uses `asyncio.wait_for` with a deadline; the write path has retry. The contract does not specify these; preserve them at the service layer, not in the contract |
 | 18 | Idempotency (upsert/delete by id) | A | Contract upsert and delete are idempotent |
 | 19 | **Full-collection scan for reconciliation** | **E** | **No contract operation enumerates all points. `get_by_ids()` and `existing_ids()` need ids; the reconciler must scan. New portable method required (§4.2)** |
@@ -210,25 +210,114 @@ Design rationale:
 
 This is the only new contract method required. No other live operation needs a new method.
 
+#### Pagination and reconciliation semantics
+
+The contract must define these semantics precisely so that an incomplete enumeration can never cause an
+unsafe deletion:
+
+- **Enumeration is best-effort, not snapshot-consistent.** The scan does not promise a stable snapshot of
+  the collection across pages. This is the smallest defensible choice: PostgreSQL is authoritative and
+  the §7.6 deletion gate is independent of scan completeness, so a snapshot guarantee would add cost
+  without adding safety. The current Qdrant reconciler is already offset-based and not snapshot-consistent
+  (`sync/reconcile.py:97-109`); the contract makes this explicit rather than accidental.
+- **Cursor opacity.** The cursor is an opaque value owned by the backend. Callers pass it back unchanged
+  and must not parse, compare, persist across sessions, or assume its internal form.
+- **Cursor lifetime and validity.** A cursor is valid only within one enumeration session (same
+  collection and same scan parameters). It may expire between pages; the contract does not promise a
+  fixed lifetime. Passing an expired or otherwise invalid cursor must raise a defined contract error
+  (`SyncError` with `stage="scroll"`), never silently restart or return arbitrary data.
+- **Exhaustion and empty pages.** `next=None` is the **only** exhaustion signal. An empty page returned
+  with a non-`None` cursor is a valid intermediate page; the caller must continue. A caller must never
+  treat an empty page as exhaustion. An empty collection enumerates as a single empty page with
+  `next=None`.
+- **Concurrent mutation.** Inserts, deletes, and updates during enumeration may cause a point to be
+  skipped, duplicated, or observed with a changed payload. There is no cross-page ordering guarantee
+  beyond stable pagination within a cursor session. Duplicates are harmless because downstream upsert and
+  delete are idempotent by id.
+- **Incomplete-scan detection.** Completeness is not observable through the contract. The reconciler may
+  report, as an operational rule (not a contract guarantee), whether the enumeration ran to exhaustion
+  (`next=None`) without an invalid-cursor interruption. On an invalid-cursor interruption the reconciler
+  restarts the enumeration from `cursor=None` and discards the partial result; if it fails repeatedly it
+  skips the round without deleting and reports the incomplete scan.
+- **A partial scan is never evidence of absence.** Because enumeration is best-effort, an id missing from
+  the scan may still exist in the collection. The reconciler's deletion decision therefore rests **solely**
+  on the §7.6 three-condition rule, evaluated per point against PostgreSQL (id absent from the expected
+  set **and** no `code_chunks` row **and** payload scope matches; `platform-evolution-plan.md:317-319`).
+  Scan absence alone never authorises a deletion. Conversely, over-backfill caused by a skipped point is
+  safe because upsert is idempotent.
+
+**§7.6 and PostgreSQL authority preserved unchanged.** The scan feeds only the candidate set; PostgreSQL
+remains authoritative for membership, and the three-condition deletion rule is not modified. An
+incomplete scan cannot authorise deletion because condition (2) — the PostgreSQL row check — is evaluated
+independently of the scan.
+
+#### Cursor representation: `object` now, language-neutral later
+
+The proposed signature uses `object` for the cursor. Evaluation for a future Python/Rust shared contract:
+
+- **`object` (Python-only contract, today).** Consistent with the existing contract style, where payload
+  and filter values are already `object` (`backends/base.py:34,43,52,65-66`); zero serialisation cost
+  in-process. It is, however, not storable, not serialisable across an FFI boundary, and type-unspecific,
+  so a shared Python/Rust contract could not express it directly.
+- **`str` opaque token (language-neutral, proposed).** A string token is JSON-friendly, storable, and
+  comparable across languages. The Qdrant adapter would map its integer offset to a string token.
+  Trade-offs: a stringify/parse step at the adapter boundary and loss of native offset typing, in exchange
+  for cross-language stability and storability. `bytes` is a more compact alternative but opaque in logs
+  and diagnostics.
+
+**Decision.** Keep `object` for the current Python-only contract (smallest defensible change, consistent
+with existing typing). Record `str` as the preferred representation **if and when** a shared Python/Rust
+contract is required (PD-14, Python/Rust contract parity). This plan documents the proposal and its
+trade-offs; it does not implement either choice.
+
 ### 4.3 Client lifecycle ownership
 
-Current state: `application.py:49` creates `vector_backend` (owns the client, `qdrant.py:130-131`);
-`application.py:50-59` wraps the same client in `QdrantDatabase`; `application.py:204-215` closes
-`QdrantDatabase` (which closes the client) but never `vector_backend`.
+**Verified current state.** The factory-built backend already owns the client and the wrapper shares it:
 
-Target: the backend is the single owner of the client. Two viable resolutions; the plan records both and
-defers the choice to implementation review (it does not change behaviour either way):
+- `create_backend(settings)` constructs `QdrantBackend(url=…, api_key=…, collections=…)` with **no**
+  client argument (`backends/factory.py:39-47`), so `_owns_client = True` (`backends/qdrant.py:129-131`).
+- `application.py:49` stores that backend as `self.vector_backend`; `application.py:50-59` then builds
+  `QdrantDatabase(..., client=self.vector_backend.client)`, passing the **same** client into the wrapper
+  (`database/qdrant.py:18-20`). `QdrantDatabase` does not track ownership.
+- `application.py:204-215` `shutdown()` closes `(embeddings, qdrant, redis, postgres)`.
+  `QdrantDatabase.close()` closes the client **unconditionally** (`database/qdrant.py:51-53`), while
+  `QdrantBackend.close()` closes it only when it owns it (`backends/qdrant.py:421-425`). `vector_backend`
+  is never closed. Today the client is therefore closed exactly once, via the wrapper, and the backend's
+  ownership is bypassed.
+- `QdrantBackend` already exposes a `check()` compatibility alias for `health()`
+  (`backends/qdrant.py:427-429`), which satisfies the `Checkable` protocol (`health/checks.py:14-15`), and
+  `QdrantBackend.health()` (`backends/qdrant.py:199-219`) performs the same reachability-plus-collection
+  status as `QdrantDatabase.check()` (`database/qdrant.py:27-49`).
 
-- **Option 1 (recommended):** the application holds `vector_backend` as the sole vector client owner.
-  `QdrantDatabase` becomes a thin readiness wrapper that delegates to `vector_backend.health()` and does
-  not own or close the client. `shutdown()` calls `vector_backend.close()`, which closes the client once
-  because it owns it (`qdrant.py:421-425`).
-- **Option 2:** keep `QdrantDatabase` as the owner and pass its client into the backend via
-  `as_backend(client)` (`qdrant.py:432-441`), so the backend does not own it and `close()` leaves it open.
-  `shutdown()` closes `QdrantDatabase` only.
+**Option 1 — backend as the sole owner (recommended).** The application holds `vector_backend` as the
+only vector client owner and `QdrantDatabase` is removed from the application path:
 
-Either way, exactly one owner closes the client, and no double-close occurs. The decision is recorded as
-an implementation note, not an owner decision, because it preserves behaviour.
+- Readiness: `_verify_dependencies` and `HealthChecker` take `vector_backend` directly; it already
+  satisfies `Checkable` via `check()`, so no protocol change is needed (`health/checks.py:14-15`).
+  `QdrantBackend.health()` is behaviourally identical to `QdrantDatabase.check()` (same
+  `get_collections` + per-collection `get_collection`, same 404 → `"missing"`, same
+  `{"collections": …}` shape). The only difference is that `health()` wraps an unreachable backend in
+  `BackendUnavailable` (`backends/qdrant.py:203-204`) while `check()` lets the raw exception propagate;
+  both are caught and reported by type name in `_check_dependency` (`application.py:137-148`) and
+  `HealthChecker.readiness` (`health/checks.py:49-62`), so observable readiness behaviour is preserved.
+- Bootstrap: per-collection `vector_backend.ensure_collection(...)` replaces
+  `ensure_collections(self.qdrant.client, ...)`; `QdrantBackend.ensure_collection` mirrors
+  `sync.collections.ensure_collection` exactly (`backends/qdrant.py:468-511`), so behaviour is unchanged.
+- Shutdown: `shutdown()` closes `vector_backend`, whose ownership-aware `close()` closes the client once
+  (`backends/qdrant.py:421-425`). No double-close; the unconditional `QdrantDatabase.close()` asymmetry
+  disappears with the wrapper.
+
+**Option 2 — keep `QdrantDatabase` as the owner.** The backend is built via `as_backend(client)` so it
+does **not** own the client (`backends/qdrant.py:432-441`); `QdrantDatabase.close()` closes it and
+`backend.close()` is a no-op. This works with existing code, but it keeps a Qdrant-specific wrapper as the
+lifecycle owner, so the application still holds a provider-specific type and the provider-independent goal
+is not met.
+
+**Recommendation: Option 1.** The backend cleanly replaces the wrapper's responsibilities because it
+already satisfies `Checkable`, already implements `health()` and `ensure_collection` with identical
+behaviour, and already owns and correctly closes the client. After migration the application layer holds
+only `VectorStoreBackend`, and exactly one owner closes the client. This is recorded as an implementation
+note, not an owner decision, because it preserves behaviour.
 
 ### 4.4 Service constructor signatures
 
@@ -257,6 +346,62 @@ Migration rule: the live services continue to catch at their boundary and map to
 subclass, never a raw provider exception. The "report the category, never the driver message" behaviour
 is preserved. No new error type is introduced.
 
+### 4.6 Consistency and visibility semantics
+
+**Current state — the contract is silent.** `base.py:109-116` (the `VectorStoreBackend` class
+docstring) documents that PostgreSQL remains authoritative for ownership and snapshot membership
+(OD-8), that a backend executes writes and reads but never decides membership, and that the write
+ordering is PG-first with nothing rolled back on failure. It documents **authority and ordering, not a
+consistency or visibility guarantee**. No capability in `capabilities.py` and no setting expresses a
+consistency model. The contract neither requires read-after-write visibility nor permits eventual
+consistency in writing; this section proposes the smallest defensible guarantee. It is a proposal, not
+a claim that the current contract already supports it.
+
+**Minimum guarantee: eventual visibility, not read-after-write.** The portable contract should guarantee
+exactly two things:
+
+1. **Write acknowledgement.** A successful `upsert` or `delete` return means the backend accepted the
+   operation (the returned count reflects accepted points/ids). Acknowledgement is **not** a promise
+   that the point is already visible to `search`.
+2. **Eventual search visibility.** Every acknowledged point becomes visible to subsequent `search`
+   calls without further intervention — no permanent invisibility. The contract does **not** require
+   read-after-write visibility: a point written and acknowledged may be temporarily absent from search
+   results on a backend whose native consistency is weaker than Qdrant's.
+
+Read-after-write is deliberately **not** required, because it is the strongest guarantee most providers
+offer and the smallest defensible contract does not need it: PostgreSQL is authoritative (OD-8) and the
+live search path re-checks every candidate against PostgreSQL (`retrieval/search.py:171-232`). A
+temporarily invisible point therefore lowers **recall**, never **correctness** — it is simply not
+returned as a candidate, and PostgreSQL hydration is unaffected.
+
+**Weaker-native-consistency adapters.** An adapter whose native consistency is weaker than eventual
+visibility must still satisfy the minimum; if it genuinely cannot, it must say so rather than silently
+downgrade. The deviation is reported through the **existing** `BackendCapabilities.notes` field
+(`capabilities.py:77`) — no new capability flag and no new setting is added. This keeps the contract at
+the smallest defensible size: consistency is a documented mandatory semantic enforced by conformance
+tests, not a negotiable capability and not a configuration profile.
+
+**Application handling of temporarily invisible writes.** The live services must never misclassify a
+temporarily invisible point as a missing record, and must never trigger unsafe repair from invisibility:
+
+- **Search** (`retrieval/search.py`): an acknowledged-but-invisible point is a recall gap, not a missing
+  record. It is not fabricated, not marked deleted, and does not alter the PG hydration or isolation
+  re-check.
+- **Skip-existing** (`sync/writepath.py:95-100,216-233`): `existing_ids` reporting an id absent means
+  "not confirmed present", so the record is re-upserted. Upsert is idempotent by id, so a duplicate write
+  is harmless; the invisibility is never treated as evidence to delete.
+- **Migration transfer** (`get_by_ids`, `backends/base.py:171-178`): an absent id falls back to
+  re-embedding from PostgreSQL, which remains authoritative.
+- **Reconciliation** (`sync/reconcile.py`): scan invisibility is never evidence of absence (§4.2); the
+  §7.6 three-condition rule, evaluated against PostgreSQL, gates every deletion.
+
+**No contradiction with PostgreSQL authority or OD-8.** PostgreSQL stays authoritative for ownership and
+snapshot membership; the vector store's visibility model affects only **when** a derived point becomes
+searchable, never **whether** it belongs. OD-8 is unchanged.
+
+**Status.** Proposed. This guarantee is not yet present in `base.py`; adding it is a Stage 1 contract
+documentation change subject to owner approval (PD-25), not an implemented behaviour.
+
 ---
 
 ## 5. Service-by-service migration sequence
@@ -274,6 +419,8 @@ lifecycle decision (§4.3) is the gate for Stage 1.
 
 - Add `scroll()` to `VectorStoreBackend` (`backends/base.py`) and implement it in `QdrantBackend`
   (`backends/qdrant.py`) by mapping the opaque cursor to the Qdrant offset.
+- Document the minimum consistency guarantee (§4.6) in the `VectorStoreBackend` contract docstring; no
+  new capability and no new setting is added.
 - Reconcile the duplicate `VectorRecord` and `CollectionConfigError` (§4.1).
 - Unify `QdrantDatabase.check()` onto `QdrantBackend.health()` (§4.3 Option 1 or 2).
 - Add conformance tests for `scroll()` (§6).
@@ -305,10 +452,15 @@ This establishes the final contract surface before any service is migrated.
 - Change `QdrantReconciler` to accept a `VectorStoreBackend` and call `backend.scroll(...)` for the
   orphan scan and `backend.delete(...)` / `sync.sync_records(...)` for repair
   (`sync/reconcile.py:46-109`).
-- Preserve the §7.6 three-condition rule and the page size. Note: the reconciler is currently unwired
-  (`reconcile_interval_seconds = 0`) and is superseded by the Rust Core reconciler at Incremental
-  Stage 1 (PD-6); migrating it here keeps the Python path consistent but does not change runtime until
-  it is wired.
+- Migrate the mechanics only: `self._client.scroll(...)` → `self._backend.scroll(...)` and
+  `self._client.delete(...)` → `self._backend.delete(...)`, keeping the page size
+  (`SCROLL_PAGE_SIZE = 256`) and the existing orphan rule unchanged. The current Python skeleton deletes
+  on "no PG row **or** stale `content_hash`" (`sync/reconcile.py:90-95`); this is **not** the §7.6
+  three-condition rule, which lives in the Rust Core. Stage 4 therefore does **not** introduce §7.6 into
+  the Python path; it preserves the skeleton's semantics behind the contract. The §7.6 three-condition
+  rule remains the target and is enforced when the Rust Core supersession lands at Incremental Stage 1
+  (PD-6). The reconciler is currently unwired (`reconcile_interval_seconds = 0`), so migrating it here
+  keeps the Python path consistent but does not change runtime until it is wired.
 
 ### Stage 5 — Remove raw-client access from the application layer
 
@@ -370,7 +522,7 @@ No new test framework or dependency is introduced. Tests use the existing pytest
 | 4 | Lifecycle double-close | If both `QdrantDatabase` and `vector_backend` close the client, one close is a no-op or an error. §4.3 resolves this; the choice is an implementation note. |
 | 5 | Reconciler is unwired | `reconcile_interval_seconds = 0`; the reconciler is superseded at Incremental Stage 1 (PD-6). Migrating it now keeps the Python path consistent but has no runtime effect until wired. Wiring is a separate decision. |
 | 6 | `AgentMemoryService` not exposed via MCP | `memory/service.py` is implemented but not wired into `mcp_server.py`. Migrating its constructor is safe but unobservable until exposed. |
-| 7 | Consistency/visibility assumptions | A non-Qdrant backend may have different visibility. The contract reports the model; the live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
+| 7 | Consistency/visibility assumptions | The contract is silent on consistency today; §4.6 proposes the minimum guarantee (eventual visibility, no read-after-write requirement). A non-Qdrant backend may have weaker native visibility; the live path must not assume Qdrant's synchronous visibility. UQ-6 (MongoDB) remains open. |
 | 8 | No benchmark claims | No profile is "measured" until §H.4 runs. This migration makes no performance claim. |
 
 ---
@@ -412,6 +564,13 @@ through the contract. A new Proposed decision, **PD-25 — Provider-independent 
 is recorded in `platform-evolution-owner-decisions.md` to authorise Stages 1–6 once approved. It is
 recorded as Proposed; recording it does not approve it. MBR-01…MBR-11 and OD-1…OD-9 retain their
 existing identifiers and statuses.
+
+**Dependency authorisation is per-decision.** Approving PD-25 does not implicitly approve PD-10, PD-17,
+or PD-6; each retains its own Proposed status and its own authorisation field. Each implementation stage
+(Stages 1–6) remains individually gated by the owner authorisation recorded against PD-25; Stage 0 is
+design only. Stage 4 must respect the Incremental Indexing roadmap and its supersession decisions: the
+Python reconciler skeleton is superseded by the Rust Core at Incremental Stage 1 (PD-6), so Stage 4
+preserves the skeleton's semantics and does not pre-empt that supersession.
 
 ---
 

@@ -685,7 +685,10 @@ are implementation, each gated by its own owner approval.
 - C: partial migration leaves raw-client access in the write and reconciliation paths.
 
 **Dependencies.** Requires PD-10 (contract) and PD-17 (extraction). Interacts with PD-6 (reconciler
-supersession at Incremental Stage 1). No ADR is modified.
+supersession at Incremental Stage 1). No ADR is modified. Approving PD-25 does not implicitly approve
+PD-10, PD-17, or PD-6; each retains its own Proposed status and its own Implementation authorization
+field. Each implementation stage of the migration remains individually gated by the owner authorisation
+recorded against PD-25.
 
 **Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
 
