@@ -660,6 +660,37 @@ OD-8 (PG authoritative) and OQ-1/CM-03 (caller identity, deferred).
 
 ---
 
+## PD-25 — Provider-independent execution path migration
+
+**Current state.** The portable `VectorStoreBackend` contract and the Qdrant adapter are implemented
+(`backends/base.py`, `backends/qdrant.py`), but the live application path bypasses the contract:
+`application.py`, `database/qdrant.py`, `mcp_server.py`, `retrieval/search.py`, `sync/writepath.py`, and
+`sync/reconcile.py` hold and query `AsyncQdrantClient` directly. `vector-backend-compatibility-and-tuning.md`
+§8.1.1 records this as "Proposed / future … not started."
+
+**Options.**
+- **A. Route the live application path through the contract** so the application layer no longer holds
+  or inspects a raw provider client, behaviour unchanged. Add the one missing portable operation (a
+  full-collection scan for reconciliation) and decide single client ownership.
+- **B. Keep the live path on raw clients** and treat the contract as an unused parallel surface.
+- **C. Migrate only the read/search path** and defer write, collection, and reconciliation.
+
+**Recommendation.** A. The contract exists; the remaining work is bounded and behaviour-preserving. The
+plan is `provider-independent-execution-path-plan.md` (Stages 0–6). Stage 0 is design only; Stages 1–6
+are implementation, each gated by its own owner approval.
+
+**Consequences.**
+- A: provider-independent execution; single client owner; no behaviour change; MCP contracts unchanged.
+- B: the contract stays off the live path; provider independence is not realised.
+- C: partial migration leaves raw-client access in the write and reconciliation paths.
+
+**Dependencies.** Requires PD-10 (contract) and PD-17 (extraction). Interacts with PD-6 (reconciler
+supersession at Incremental Stage 1). No ADR is modified.
+
+**Implementation authorization:** ☐ proposed ☐ approved ☐ deferred ☐ rejected
+
+---
+
 ## Roadmap matrix
 
 Separates what exists from what is planned. "Owner-approval-required" marks items that cannot
@@ -690,6 +721,7 @@ start without a PD above.
 | TypeScript boundaries | **New design** | P4 | **PD-15** | No Node runtime in either Core |
 | Benchmark / Rust promotion criteria | **New design** | P4 | **PD-16** | §H.4 methodology only, no results |
 | Adapter priority | **New design** | P6 | **PD-17** | Extract first; pgvector next |
+| Provider-independent execution path | **New design** | P6 | **PD-25** | Route live path through the contract; behaviour unchanged |
 | Multi-representation indexing | **New design** | Retrieval-efficiency | **PD-18** | Embed only with measured benefit |
 | Context Assembly Engine | **New design** | Retrieval-efficiency | **PD-19, PD-20** | Server-enforced token budget |
 | Tokenizer adapters | **New design** | Retrieval-efficiency | **PD-20** | Exact vs estimated counting |
@@ -747,6 +779,7 @@ Recorded here for resolution; not resolved by editing the source documents.
 | PD-22 | *(pending)* | | |
 | PD-23 | *(pending)* | | |
 | PD-24 | *(pending)* | | |
+| PD-25 | *(pending)* | | |
 
 No decision in this document is approved by recording it. Implementation begins only when the
 owner sets the corresponding **Implementation authorization** field to *approved*.
