@@ -10,9 +10,18 @@ change was performed. Every **Recommendation** below is not binding until the ow
 approves it; every **Open** item is undecided.
 
 **Date:** 2026-12-27
-**Baseline verified at authoring time:** git `main` @ `2454d62` (`test: make transport
-conformance cleanup failure-safe`), clean working tree, no untracked files, `HEAD ==
-origin/main`.
+**Revision 2:** 2026-12-27 — documentation-only design correction after owner review
+(findings 1–4 and concurrency reviews A–F). Baseline re-verified at revision time: git
+`main` @ `ceb74c4` (`docs: prepare P4e durable jobs implementation readiness`), clean
+working tree, `HEAD == origin/main`. No Rust source, Python source, migration, schema,
+infra, or owner-decision status changed. The corrections are recorded in §9; the corrected
+design lives in §2 (state machine §2.5, claim protocol §2.7, attempt/retry/recovery §2.8,
+sequences/retention §2.11/§2.13, transactions §2.14, fencing §2.20, sync compatibility
+§2.21) and §4 (schema §4.1, deployment ordering §4.4–§4.5).
+**Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
+transport conformance cleanup failure-safe`), clean working tree, no untracked files,
+`HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
+(`ceb74c4` is documentation-only; no `src/` file differs between `2454d62` and `ceb74c4`).
 
 **Legend used throughout** (same convention as
 [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)):
@@ -154,7 +163,7 @@ not attribute it to P4e changes.
 | Architecture doc §11 baseline table rows describing `api.rs` / no gRPC | **Historical** — explicitly marked superseded in the document; `api.rs` is deleted and gRPC exists. |
 | Architecture doc §11.2 dependency baseline (no tonic/prost) | **Stale by design** — superseded by the §15.7 P4c runtime record; tonic/prost/bytes are now declared. `futures`/`tokio-stream` are still absent — that part remains accurate. |
 | Plan §8 P4e row ("Job/lease/cancellation/sequence/event schema under ADR-006; requires its own migration authorization") | **Accurate and still pending.** |
-| Plan §5.4.1 constraint "existing synchronous behaviour remains available so current clients are not broken" | **Binding for P4e design** — §2.14 below preserves the synchronous path. |
+| Plan §5.4.1 constraint "existing synchronous behaviour remains available so current clients are not broken" | **Binding for P4e design** — §2.18 and §2.21 below preserve the synchronous path. |
 | PD-28 approval record | **Approved — Option A**, with the transactional outbox explicitly recorded as a *recommendation*, not part of the approval. |
 
 ### 1.3 Capability gap for P4e
@@ -167,7 +176,7 @@ not attribute it to P4e changes.
 | Worker execution, bounded concurrency, recovery | Absent | §2.7–§2.8 |
 | Idempotent job submission (client key) | Partial (only `uq_indexing_runs_active`) | §2.6, §5 (open) |
 | Cancellation semantics distinction (subscription vs request vs job) | Specified in architecture §8.5; not implemented | §2.9 |
-| Asynchronous job operations on both transports | Absent; `POST .../index` is synchronous | §2.14, §2.15 |
+| Asynchronous job operations on both transports | Absent; `POST .../index` is synchronous | §2.18, §2.21 |
 | SSE / gRPC streaming, replay, reconnection | Absent — P4f scope | §6 (plan only) |
 | `futures` / `tokio-stream` dependencies | Absent | P4f implementation time |
 
@@ -223,7 +232,7 @@ declared or trivially additive at implementation time.
 | `event_type` | string constant | From the catalog below |
 | `schema_version` | u32 | Envelope+payload version; starts at 1 |
 | `job_id` | UUID (the run id) | Durable job identity |
-| `sequence` | i64 | Monotonic per job, starting at 1, **no gaps** |
+| `sequence` | i64 | Monotonic per job, starting at 1; gapless **allocation**, never reused (retention may truncate a stored prefix — surfaced explicitly, §2.11/§2.13) |
 | `occurred_at` | RFC 3339 UTC | When the event happened |
 | `attempt` | u32 | Attempt that produced the event |
 | `progress` | optional JSON object | Progress payload; never source content, never secrets |
@@ -248,6 +257,33 @@ never coalesced or pruned ahead of the run's other terminal record** — this pr
 the architecture doc §6.6 invariant candidates. Events never carry credentials,
 secrets, or source-file content (architecture §6.1).
 
+**Event contract rules (recommended; binding on P4e implementers and P4f projections):**
+
+1. **Closed catalog, additive extension.** `event_type` values come only from the catalog
+   above. New event names may be added in later revisions, but an existing name's meaning
+   never changes. Producers may only emit catalog names; a consumer must not assume any
+   name outside the catalog it understands.
+2. **Versioned, additive-only payloads.** `schema_version` covers envelope + payload
+   together and starts at 1. Payload *additions* (new optional fields) bump the minor
+   interpretation but keep `schema_version` semantics backward-compatible for readers;
+   any *removal or reinterpretation* of an existing field requires a `schema_version`
+   bump and a documented migration note. Readers MUST skip (not fail on) events whose
+   `schema_version` or `event_type` they do not understand — forward compatibility is a
+   hard requirement because P4f subscribers outlive individual server revisions.
+3. **Required vs optional envelope fields.** Required: `event_type`, `schema_version`,
+   `job_id`, `sequence`, `occurred_at`, `attempt`. Optional: `progress`, `traceparent`.
+   A consumer may rely on required fields being present and correctly typed in every
+   stored event row.
+4. **Payload cap.** Each event payload is capped at 4 KB (recommended; §5.3). Exceeding
+   it is an `InvalidInput`-class producer error, never silent truncation. Large detail
+   belongs in run-row counters, not JSON.
+5. **No transport types.** The envelope and payloads contain only primitive/serde types
+   (constraint §3.8): no Axum/Tonic/ prost types, no `Vec<u8>` binary blobs, no secrets,
+   no source content.
+6. **Event attribution.** Every event records the `attempt` that produced it. Events
+   emitted by a recovering sweeper (not the owning worker) record the attempt they
+   *describe* — see the attempt-counting contract in §2.8.2.
+
 ### 2.4 Durable job model and identity (§2 topics 2, 4)
 
 The run row **is** the job. Job identity is the existing `indexing_runs.id` (UUIDv7,
@@ -262,17 +298,25 @@ P4e **adds columns** to `indexing_runs` (all nullable or defaulted; §4 details)
 | `lease_epoch` | Monotonic counter bumped on every (re)lease; fencing token (§2.8) |
 | `leased_at`, `lease_expires_at` | Lease window |
 | `last_heartbeat_at` | Liveness signal |
-| `attempt`, `max_attempts` | Bounded retries |
+| `attempt`, `max_attempts` | Bounded retries (attempt incremented only at claim, §2.8.2) |
+| `next_attempt_at` | Retry-backoff eligibility gate; claim refuses future values (§2.7, §2.8.7) |
 | `cancel_requested` | Boolean; distinct from terminal `status` (§2.9) |
 | `deadline_at` | Per-job wall-clock bound (architecture §8.4) |
 | `traceparent` | Inherited from submitting request |
 | `idempotency_key` (+ partial unique index) | Optional client-supplied key (§2.6; open, §5.7) |
 | `last_sequence` | Last committed event sequence for the job (denormalized to make sequence assignment cheap and lock-scoped) |
 
-Job state remains the existing five-value `status` vocabulary and the existing
-transition table (`src/runs.rs:29-35`). **No state-machine change** — P4e adds
-execution machinery around it, so `invalid_run_transition` semantics and both transports'
-existing projections stay exact.
+Job state remains the existing five-value `status` vocabulary (`pending, running,
+succeeded, failed, cancelled`) — **no new status values**. The application transition
+table gains exactly **one new edge**: `running → pending` (retry re-queue), required
+because a bounded-retry design must return a failed attempt to the queue. This was
+previously described here as "no state-machine change", which contradicted §2.5 and the
+E3 task; that claim is **corrected**. The correction is an application-code change in
+`src/runs.rs` (the transition map at `src/runs.rs:29-35`), not a schema change: the
+`ck_indexing_runs_status` CHECK enumerates status *values*, not transitions, so it needs
+no modification (§4.1). `invalid_run_transition` semantics and both transports' existing
+projections stay exact for every transition that exists today; the only behavioral delta
+is that `running → pending` stops being rejected.
 
 ### 2.5 Job lifecycle
 
@@ -280,7 +324,8 @@ existing projections stay exact.
   (submit)          (claim)                (complete)
 pending ──────▶ running ─────────────▶ succeeded
    │  ▲            │  ▲   ▲  (retry after attempt failure / lease expiry:
-   │  │            │  │  │      running → pending, attempt+1, JobAttemptFailed)
+   │  │            │  │  │      running → pending, attempt unchanged,
+   │  │            │  │  │      JobAttemptFailed or JobRecovered)
    │  └─ (cancel)──┤  │  └── (cancel)
    ▼               ▼  ▼
 cancelled        failed
@@ -293,6 +338,43 @@ decision for owner review, because today `running` cannot return to `pending`
 (`src/runs.rs:29-35` rejects it). Alternative: model retries as fresh run rows chained
 by a `retried_from_run_id` column — rejected as the primary design because it fragments
 the one-active-run uniqueness and the client-visible job identity across retries.
+
+**Complete P4e transition table (recommended; supersedes the partial sketch above):**
+
+| From | To | Trigger | Attempt effect | Lease effect | Event |
+| --- | --- | --- | --- | --- | --- |
+| `pending` | `running` | Worker claim (§2.7) | `attempt + 1` (sole increment site) | lease acquired (`worker_id`, `lease_epoch+1`, `leased_at`, `lease_expires_at`) | `JobStarted` |
+| `pending` | `cancelled` | Cancel operation before any claim | none | cleared | `JobCancelled` |
+| `pending` | `failed` | Non-retryable rejection at claim-adjacent validation, or operator action | none | cleared | `JobFailed` |
+| `running` | `succeeded` | Worker commits terminal success (fenced, cancel-checked) | none | cleared | `JobSucceeded` |
+| `running` | `failed` | Non-retryable failure, or retryable failure with `attempt >= max_attempts` (fenced) | none | cleared | `JobFailed` |
+| `running` | `cancelled` | Worker observes `cancel_requested` at a batch boundary (fenced) | none | cleared | `JobCancelled` |
+| `running` | `pending` | **NEW** — retryable failure with attempts remaining, or lease-expiry recovery (§2.8) | none (re-queue never increments) | cleared (`worker_id`, `leased_at`, `lease_expires_at`, `last_heartbeat_at` set NULL; `lease_epoch` **kept** for fencing history); `next_attempt_at` set per backoff (§2.8.7) | `JobAttemptFailed` (worker-observed failure) or `JobRecovered` (sweeper-observed expiry) — never both (§2.8.3) |
+| `succeeded` / `failed` / `cancelled` | *(nothing)* | Terminal statuses admit nothing | — | — | — |
+
+**Invariants (each enforced by a conditional UPDATE, never by read-then-write):**
+
+1. Every transition is a single fenced conditional UPDATE — `UPDATE ... WHERE id = $job
+   AND status = $expected AND (worker_id = $w AND lease_epoch = $e)` for worker-driven
+   transitions — so a stale or duplicate actor matches zero rows and emits nothing
+   (§2.8.3, §2.14). The current `transition()` in `src/runs.rs` is read-then-
+   unconditional-UPDATE; P4e replaces that pattern in the job paths.
+2. **Only the claim increments `attempt`.** Re-queue (`running → pending`) and recovery
+   never increment it (§2.8.2). `max_attempts` is therefore an upper bound on the number
+   of *claims*, checked at the two decision points that would otherwise exceed it: the
+   retryable-failure re-queue and the terminal-failure decision.
+3. A stale worker cannot re-queue its own attempt: the re-queue UPDATE is fenced on
+   `(worker_id, lease_epoch)` and, for the worker-driven path, on `status = 'running'`
+   with the current epoch; once the lease is stolen or expired, the stale worker's fence
+   fails and it can only observe, never write.
+4. `uq_indexing_runs_active` (partial unique on `(repository_id, branch_id)` where
+   status in `('pending','running')`) is **not modified** and keeps its guarantee across
+   retries: `running → pending` moves the row between two statuses that are *both inside*
+   the partial index, so the row occupies the same uniqueness slot before and after the
+   re-queue. No second concurrent run can be created for the same branch while a retried
+   job exists, and the re-queue itself can never violate the constraint.
+5. No schema CHECK change is needed for the new edge: `ck_indexing_runs_status`
+   enumerates status values, not transitions (§4.1).
 
 ### 2.6 Job submission and idempotency (§2 topic 6)
 
@@ -318,17 +400,34 @@ the one-active-run uniqueness and the client-visible job identity across retries
   UPDATE indexing_runs
      SET status='running', worker_id=$w, lease_epoch=lease_epoch+1,
          leased_at=now(), lease_expires_at=now()+$lease,
+         last_heartbeat_at=now(), next_attempt_at=NULL,
          attempt=attempt+1, started_at=COALESCE(started_at, now())
-   WHERE id = (
-     SELECT id FROM indexing_runs
-      WHERE status='pending' AND (lease_expires_at IS NULL OR lease_expires_at < now())
-      ORDER BY created_at
-      FOR UPDATE SKIP LOCKED
-      LIMIT 1)
+    WHERE id = (
+      SELECT id FROM indexing_runs
+       WHERE status='pending'
+         AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+       ORDER BY created_at
+       FOR UPDATE SKIP LOCKED
+       LIMIT 1)
   RETURNING *;
   ```
 
-  followed by the `JobStarted` event insert **in the same transaction** (§2.14).
+  followed by the `JobStarted` event insert **in the same transaction** (§2.14). Three
+  properties of this statement are load-bearing and were corrected in Revision 2:
+
+  - **Backoff predicate.** Eligibility is gated on `next_attempt_at` (§2.8.7), *not* on
+    lease columns. The earlier draft reused `lease_expires_at < now()` as the
+    not-yet-eligible test, which conflated "lease expired" with "backoff elapsed" and
+    would let a freshly re-queued job be re-claimed immediately, defeating backoff. The
+    lease predicate is removed: every transition into `pending` (§2.5) clears the lease
+    columns, so a `pending` row's lease fields are always NULL and carry no eligibility
+    information.
+  - **Sole attempt increment.** `attempt=attempt+1` appears here and *only* here. The
+    recovery sweep and the retry re-queue do **not** increment (§2.8.2); they only move
+    the row and set `next_attempt_at`.
+  - **`FOR UPDATE SKIP LOCKED`** on the inner select keeps concurrent claims from
+    contending on the same row; the outer UPDATE is the fence (a second worker's claim of
+    the same id would match zero rows because `status` is no longer `'pending'`).
 - The existing `IndexingOptions` per-batch semaphore stays the intra-job bound; the
   worker pool is the inter-job bound. Pipeline staging (discovery/embed/persist overlap
   across jobs) is **deferred** — plan §5.4.1 lists it as the target shape, but P4e's
@@ -338,28 +437,167 @@ the one-active-run uniqueness and the client-visible job identity across retries
 
 ### 2.8 Leases, heartbeats, retries, crash recovery (§2 topic 8)
 
-- **Lease.** `lease_expires_at = now() + CORE_JOB_LEASE_SECONDS` (recommended default
-  120s; **open**, §5.5). Heartbeat: every `CORE_JOB_HEARTBEAT_SECONDS` (recommended 30s)
-  the worker extends the lease **and** commits any accumulated progress in one
-  transaction; a progress update doubles as a heartbeat, so an active worker need not do
-  two writes.
-- **Fencing.** Every worker write carries `(job_id, worker_id, lease_epoch)` in its WHERE
-  clause. A write that matches zero rows means the lease was lost or stolen: the worker
-  treats this as fatal for that attempt, emits nothing further, and the job is either
-  already re-leased or pending recovery. This makes a resurrected/stalled worker unable
-  to corrupt state after its lease expires — the classic dual-worker hazard.
-- **Recovery.** Two triggers:
-  1. **Startup sweep** — at boot, any `running` row with an expired lease is
-     transitioned `running → pending` (`attempt+1` if retries remain, else `failed`) with
-     a `JobRecovered` event.
-  2. **Periodic sweeper** — a low-frequency Tokio task re-checks expired leases while the
-     process runs (also catches a worker task that died without process exit).
-- **Retries.** Bounded by `max_attempts` (recommended default 3; **open**, §5.4). Only
-  retryable failure classes are retried (classification **open**, §5.4); e.g. embedding
-  provider unavailability is retryable, invalid input or repository errors are not.
-  Retried jobs re-enter `pending` and are re-claimable by any worker. Re-execution safety
-  rides on the existing design: UUIDv7 chunk ids and PostgreSQL-first writes make
-  re-transfer idempotent (plan §5.4.1).
+Revision 2 rewrites this section to remove an attempt-counting double-increment, to make
+the retry/recovery behavior exhaustive and mutually exclusive, and to point at the
+fencing analysis. Sub-parts are labeled 2.8.1–2.8.7.
+
+#### 2.8.1 Lease and heartbeat
+
+- **Lease.** On claim, `lease_expires_at = now() + CORE_JOB_LEASE_SECONDS` (recommended
+  default 120s; **open**, §5.5). `leased_at` and `last_heartbeat_at` are set at claim.
+- **Heartbeat.** Every `CORE_JOB_HEARTBEAT_SECONDS` (recommended 30s) the worker extends
+  the lease **and** commits any accumulated progress in one fenced transaction; a progress
+  update doubles as a heartbeat, so an active worker need not do two writes. The heartbeat
+  UPDATE is fenced on `(job_id, worker_id, lease_epoch)` (§2.8.5); a zero-row match means
+  the lease was lost and the worker stops.
+- **Lease expiry is the recovery trigger, not the failure trigger.** A worker that is
+  merely slow (not dead) keeps heartbeating and is never reclaimed. Only a *missed
+  heartbeat past `lease_expires_at`* makes the row recoverable (§2.8.6).
+
+#### 2.8.2 Attempt-counting contract (corrected)
+
+The Revision 1 text incremented `attempt` in **both** the claim statement and the recovery
+sweep, which double-counts a single logical execution and can exhaust `max_attempts`
+before the job ever runs its allowed number of times. The corrected contract:
+
+- `attempt` starts at **0** on submission.
+- **The claim is the sole increment site** (§2.7). Entering `running` means "this is
+  attempt *N*", where *N* is the value just written.
+- **Re-queue (`running → pending`) never increments.** A retryable failure returns the
+  row to `pending` with the *same* `attempt` value; the next claim will increment it.
+- **Recovery never increments.** A lease-expiry reclaim moves `running → pending` (or to
+  terminal `failed`) without touching `attempt`; the next claim increments it.
+- Therefore **`max_attempts` is an upper bound on the number of claims**, i.e. the number
+  of times the job body actually executes. The bound is checked at exactly two decision
+  points, both *before* committing a transition:
+  1. the retryable-failure re-queue: re-queue only if `attempt < max_attempts`, else
+     commit terminal `failed`;
+  2. the terminal-failure decision for a non-retryable failure: always terminal regardless
+     of `attempt`.
+- **Events report the claim attempt.** Every event's `attempt` field is the value of the
+  run row's `attempt` column at the time the event is emitted. A `JobStarted` emitted by a
+  claim records the just-incremented attempt. A `JobAttemptFailed` emitted by the failing
+  worker records the attempt that failed. A `JobRecovered` emitted by a sweeper records
+  the attempt it *interrupts* (the current `attempt` value), because the sweeper does not
+  own an attempt of its own.
+
+Worked examples (`max_attempts = 3`):
+
+| Scenario | `attempt` trace | Claims executed | Terminal |
+| --- | --- | --- | --- |
+| Succeeds first try | `0 →(claim)→ 1 →(success)→ 1` | 1 | `succeeded` |
+| Fails retryably twice, then succeeds | `0 →1 →(requeue)→ 1 →2 →(requeue)→ 2 →3 →(success)→ 3` | 3 | `succeeded` |
+| Fails retryably every time | `0 →1 →2 →3 →(requeue refused: 3 ≥ 3)→ 3` | 3 | `failed` |
+| Crashes once (lease expiry), then succeeds | `0 →1 →(recover, stays 1)→ 1 →2 →(success)→ 2` | 2 | `succeeded` |
+
+In every row the increment happens only on a claim; re-queue and recovery leaves `attempt`
+unchanged. In the third row the re-queue decision sees `attempt (3) >= max_attempts (3)`
+and commits terminal `failed` instead of re-queueing, so the job body executes at most 3
+times.
+
+#### 2.8.3 Retry and recovery behavior (exhaustive, mutually exclusive)
+
+Each case below is a distinct transition; the event each case emits is chosen so that
+**no two cases can emit for the same logical failure**. The key exclusivity rule: a
+*worker-observed* failure emits `JobAttemptFailed`; a *sweeper-observed* lease expiry
+emits `JobRecovered`; and because a stale worker that lost its lease emits **nothing**
+(§2.8.5), `JobAttemptFailed` and `JobRecovered` are mutually exclusive for any given
+attempt — the loser of the fencing race is silent.
+
+| # | Case | State transition | `attempt` | Lease columns | Event emitted | Next eligibility |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Retryable failure, attempts remain | `running → pending` (worker, fenced) | unchanged | cleared; `next_attempt_at` set | `JobAttemptFailed` (attempt=N) | `now() + backoff(N)` (§2.8.7) |
+| 2 | Non-retryable failure | `running → failed` (worker, fenced) | unchanged | cleared | `JobFailed` (attempt=N) | terminal |
+| 3 | Retryable failure, `attempt >= max_attempts` | `running → failed` (worker, fenced) | unchanged | cleared | `JobFailed` (attempt=N) | terminal |
+| 4 | Worker crash / process exit mid-run | *(no worker write)* — row stays `running` with stale lease | unchanged | stale until swept | *(none yet)* | recovery sweep (§2.8.6) reclaims |
+| 5 | Lease expires (heartbeat missed) | `running → pending` (sweeper, fenced on expired lease) | unchanged | cleared; `next_attempt_at` set | `JobRecovered` (attempt=N, the interrupted attempt) | `now() + backoff(N)` |
+| 6 | Lease expires **and** `attempt >= max_attempts` | `running → failed` (sweeper) | unchanged | cleared | `JobFailed` (attempt=N) | terminal |
+| 7 | Stale worker wakes after its lease was stolen/expired | *(no write — fence fails)* | unchanged | — | **none** | — |
+
+Case 7 is the dual-worker hazard closed: once case 5 has reclaimed the row (bumping
+`lease_epoch` on the *next* claim, and clearing this worker's `worker_id`), the stale
+worker's next fenced UPDATE matches zero rows, so it can neither re-queue nor emit a
+competing `JobAttemptFailed`. Only the sweeper's `JobRecovered` is recorded.
+
+**Fencing mechanics** (why a stale worker is silent): every worker write — progress,
+heartbeat, terminal, re-queue — carries `WHERE id=$job AND worker_id=$w AND
+lease_epoch=$e AND status='running'`. A zero-row match is treated as *fatal for that
+attempt*: the worker emits nothing further and returns; the job is either already
+re-leased or awaiting recovery. See §2.20 for the full fencing analysis including the
+Qdrant boundary.
+
+#### 2.8.4 Event-ownership rules
+
+- A **worker** owns events for the attempt it currently holds the lease for: `JobStarted`
+  (at claim), `JobProgress`, `JobAttemptFailed` (retryable failure it observed), and the
+  terminal `JobSucceeded`/`JobFailed`/`JobCancelled` it commits.
+- A **sweeper** (recovery) owns `JobRecovered` and the terminal `JobFailed` it commits
+  when an expired lease is reclaimed with no attempts remaining.
+- **Nobody** owns events for an attempt whose lease was lost: the losing worker is fenced
+  out and emits nothing (§2.8.3 case 7). This is what makes `JobAttemptFailed` and
+  `JobRecovered` mutually exclusive per attempt.
+- The **cancel operation** (a request handler, not a worker) owns `JobCancelRequested`
+  and, if it commits the terminal transition itself on an already-`pending`/`running` row
+  per §2.9, `JobCancelled`.
+
+#### 2.8.5 Fencing token and epoch semantics
+
+`lease_epoch` is a monotonic counter on the run row, incremented **only on claim**
+(`lease_epoch = lease_epoch + 1` in §2.7). It is never reset by re-queue or recovery, so
+it strictly increases across the job's lifetime and uniquely identifies each lease
+generation. A worker holds `(worker_id, lease_epoch)` for exactly one generation; any
+write bearing an older epoch is stale. The epoch is *not* written into event payloads or
+into the vector store (§2.20) — it is a database-side fencing token only.
+
+#### 2.8.6 Recovery triggers
+
+1. **Startup sweep** — at process boot, every `running` row whose `lease_expires_at` is in
+   the past is reclaimed per §2.8.3 cases 5/6 (re-queue with `JobRecovered`, or terminal
+   `failed` with `JobFailed` if no attempts remain). This catches work orphaned by a
+   process restart.
+2. **Periodic sweeper** — a low-frequency Tokio task (recommended every 30s; **open**,
+   §5.5) re-checks `running` rows with expired leases while the process runs. This catches
+   a worker *task* that died (panic, cancellation) without the process exiting, and a
+   worker whose heartbeat stopped but whose process lives.
+
+Both triggers use the same fenced reclaim UPDATE, so they cannot double-recover a row:
+the first reclaim clears the lease columns and changes `status`, so a second sweep sees no
+matching `running`+expired-lease row.
+
+#### 2.8.7 Retry policy, backoff, and re-execution safety
+
+- **Bounded retries.** `max_attempts` (recommended default 3; **open**, §5.4) bounds the
+  number of *claims* (§2.8.2). Only retryable failure classes are retried; classification
+  is **open** (§5.4) — e.g. embedding/vector-provider unavailability is retryable, invalid
+  input or repository-identity errors are not.
+- **Backoff via `next_attempt_at`.** A retryable re-queue sets
+  `next_attempt_at = now() + backoff(attempt)`, recommended exponential
+  `BASE × 2^(attempt-1)` with `BASE = 30s` capped at `CAP = 10m` (**open**, §5.4). The
+  claim predicate (§2.7) refuses any `pending` row whose `next_attempt_at` is in the
+  future, so backoff is enforced by the database, not by worker sleep. **Reusing
+  `lease_expires_at` for backoff is rejected**: it would conflate "lease expired" (a
+  recovery signal) with "not yet eligible" (a scheduling signal) and reintroduce the
+  double-meaning bug this revision removes. `next_attempt_at` is a dedicated column
+  (§4.1).
+- **Re-execution safety (corrected).** Revision 1 claimed re-execution was idempotent
+  "because UUIDv7 chunk ids make re-transfer idempotent". That is **false**: chunk ids are
+  random UUIDv7 generated per insert (`src/chunks.rs:165`), and
+  `uq_code_chunks_run_ordinal` is unique on `(run_id, ordinal)`, so a naive re-run that
+  re-inserted the same ordinals under the same `run_id` would collide. The corrected
+  re-execution protocol is:
+  1. On reclaim of a partially-completed attempt, the new attempt first **deletes the
+     prior attempt's chunk rows for this `run_id`** (`DELETE FROM code_chunks WHERE
+     run_id = $job`) and the corresponding Qdrant points (resolved from the rows about to
+     be deleted, before deletion), so the run starts from a clean chunk set; then
+  2. re-runs discovery → chunk → persist → embed/upsert from the repository's current
+     checkout.
+
+  This is safe because a run's chunks are wholly owned by that `run_id`; deleting and
+  re-inserting them under the same run never touches another run's data. The
+  PostgreSQL-first write order is preserved, so a crash between chunk-commit and
+  vector-sync still leaves committed rows for reconciliation (§2.16). Residual orphan
+  Qdrant points (if a crash lands between row-delete and point-delete) are §7.6-true
+  orphans handled by the future reconciliation stage, not by P4e (§2.20).
 
 ### 2.9 Cancellation (§2 topic 9)
 
@@ -391,7 +629,7 @@ rows, keep the latest counters) is **open** (§5.1).
 
 ### 2.11 Event sequence numbers and ordering (§2 topic 11)
 
-- Per job: `sequence` starts at 1 and increases by exactly 1 — **no gaps**, enforced by
+- Per job: `sequence` starts at 1 and **allocation** increases by exactly 1 — enforced by
   assignment inside the job row's lock:
 
   ```sql
@@ -401,14 +639,27 @@ rows, keep the latest counters) is **open** (§5.1).
   ```
 
   All event inserts for a job occur in transactions that hold the job row lock, so
-  sequences are gapless and monotonic without a global sequence generator.
+  sequences are allocated gaplessly and monotonically without a global sequence generator.
+- **Gapless *allocation* is not the same as gapless *storage*.** Revision 1 said "no
+  gaps" without qualification, which collided with the retention/pruning design (§2.13,
+  §5.2): pruning deletes old event *rows*, so a client replaying an old cursor can observe
+  a gap between the lowest retained sequence and the next. The corrected guarantee is:
+  - **Allocation** is gapless and never reuses a sequence number, for the lifetime of the
+    job row. `last_sequence` only ever increases; a pruned sequence is never reissued.
+  - **Storage** may have a truncated *prefix* after retention pruning. The server exposes
+    `earliest_retained_sequence` (and `next_sequence` / a truncated flag) on the run/event
+    read path so a client can tell "you are behind retention" from "events were skipped".
+  - A replay whose cursor is below `earliest_retained_sequence` receives the explicit
+    `events_retention_truncated` error carrying that sequence (§4.6, §5.8), never a silent
+    partial result.
 - Global (BIGSERIAL-style) event ids are **rejected**: they create gaps across jobs and
   make "replay everything after cursor N" ill-defined per job. The event row still gets
   a UUIDv7 primary key (ADR-003) for cross-store identity; ordering uses `(job_id,
   sequence)`.
 - **At-least-once** is the delivery contract; **exactly-once is not claimed** (approved
   direction, architecture §6.5). Duplicates are expected at the subscriber edge and
-  deduplicated by `(job_id, sequence)`.
+  deduplicated by `(job_id, sequence)`. Because sequence numbers are never reused,
+  `(job_id, sequence)` is a stable dedup key even across retries and recovery.
 
 ### 2.12 At-least-once delivery and consumer deduplication (§2 topic 12)
 
@@ -424,12 +675,26 @@ rows, keep the latest counters) is **open** (§5.1).
 
 - `job_events` is append-only for a job's lifetime; pruning follows the retention policy
   (**open**, §5.2). Pruning removes events but **never** removes the run row or its
-  terminal state; a run's terminal event is pruned only under the same retention window
-  as everything else, and replay behavior after truncation is explicitly reported
-  (§5.8), never silently truncated.
+  terminal state.
+- **Run row is the source of truth for state.** Because the run row (`indexing_runs`)
+  carries `status`, counters, `attempt`, and `last_sequence`, a job's authoritative state
+  is recoverable even if *all* of its events are pruned. Event history is an audit/replay
+  overlay, not the state store; pruning can therefore never make a job's state ambiguous.
+- **Terminal events: retained (recommended).** The recommended retention policy (§5.2,
+  §4.6) keeps each run's terminal event (`JobSucceeded`/`JobFailed`/`JobCancelled`) for at
+  least as long as the run row, so the final outcome is always auditable alongside the
+  state. Non-terminal classes (notably `JobProgress`) are pruned under the configured
+  window. Whether terminal events are retained *forever* or under the same window is part
+  of the §5.2 decision; the recommendation is to retain them with the run row.
+- **Behavior when all events are pruned.** A replay request with any cursor returns
+  `events_retention_truncated` (or an empty result with the truncation flag set), and the
+  client resyncs from the run row's current state and counters. No component infers state
+  from the absence of events.
 - Replay read path: `SELECT ... WHERE job_id=$j AND sequence>$cursor ORDER BY sequence`
   — served in P4e by a bounded unary polling operation, and in P4f by SSE
-  (`Last-Event-ID`) and gRPC server-streaming with a resume cursor.
+  (`Last-Event-ID`) and gRPC server-streaming with a resume cursor. The read path also
+  returns `earliest_retained_sequence` so the client can detect a cursor that fell behind
+  retention (§2.11).
 
 ### 2.14 Transaction boundaries and outbox (§2 topics 14, 15)
 
@@ -449,6 +714,26 @@ committed state cannot lose its events.
 | Recovery | UPDATE (`running → pending`/`failed`) + `JobRecovered` event |
 | Terminal | Conditional UPDATE (fenced) + `JobSucceeded`/`JobFailed`/`JobCancelled` |
 | Cancel request | UPDATE `cancel_requested` + `JobCancelRequested` event |
+
+**Per-transaction consistency analysis (Revision 2, review F).** Isolation level:
+PostgreSQL default **READ COMMITTED** is sufficient — every state mutation is a
+conditional UPDATE that re-evaluates its predicate against the latest committed row
+version, so no transaction needs SERIALIZABLE or advisory locks. The concurrency control
+is *row locks plus conditional predicates*, and the discipline is **single-row lock
+scope**: a transaction locks at most one `indexing_runs` row (plus inserts into
+`job_events`, which take no competing row locks because `(job_id, sequence)` is unique and
+append-only). No transaction ever holds a job row lock across non-database I/O (§4.3).
+
+| Operation | Race / crash window | Why it is safe |
+| --- | --- | --- |
+| Submit | Two concurrent submits for the same (repo, branch) | `uq_indexing_runs_active` partial unique index admits exactly one `pending`/`running` row; the loser gets `active_run_exists`. Idempotency-key replay (§2.6) is checked in the same transaction. |
+| Claim | Two workers claim the same `pending` row | `FOR UPDATE SKIP LOCKED` serializes selection; the outer conditional UPDATE re-checks `status='pending'`, so the second claimant matches zero rows. |
+| Claim vs cancel | Cancel arrives while a claim commits | Both are conditional UPDATEs on the same row; whichever commits second re-evaluates `status` and either cancels a `running` row (legal) or finds it terminal (no-op). No interleaving can produce two terminal states. |
+| Progress/heartbeat vs lease theft | Worker writes after its lease was reclaimed | Fenced UPDATE on `(worker_id, lease_epoch)` matches zero rows; the worker observes the miss and stops (§2.8.3). The reclaimer's writes are unaffected. |
+| Retry re-queue vs recovery sweep | Worker re-queues the same row the sweeper is reclaiming | Both target `status='running'` with the same fencing predicate; exactly one commits (the row is no longer `running` for the other). The emitted event is therefore unique (§2.8.3). |
+| Terminal vs cancel request | Worker commits `succeeded` while a cancel is in flight | Terminal-wins rule (§2.9, §5.6): the cancel re-reads status in its transaction and no-ops on a terminal row; the worker's terminal UPDATE re-checks `cancel_requested` first. At most one terminal outcome commits. |
+| Event insert vs state change | Crash between state UPDATE and event INSERT | **Impossible by construction**: both happen in one transaction, so they commit or roll back together. This is the property that replaces the outbox dispatch-cursor window. |
+| Sequence allocation vs concurrent event insert | Two transactions allocate the same `sequence` | Both hold the job row lock (`FOR UPDATE` on `indexing_runs`) while reading `last_sequence`; the second waits, then allocates `last_sequence + 1`. `UNIQUE (job_id, sequence)` is the belt-and-braces enforcement. |
 
 **Rejected alternative (recorded for the record):** a separate `job_outbox` table plus a
 dispatcher that forwards rows to channels and marks them dispatched. It adds a table,
@@ -485,9 +770,11 @@ Unchanged domain semantics, now crash-safe: chunks commit PostgreSQL-first; a ve
 failure fails the run with committed rows preserved for reconciliation (`src/indexing.rs`
 pipeline doc). P4e adds: partial counters survive a crash (they are committed with the
 progress transaction); a reclaimed attempt starts from the repository's current checkout
-as a fresh full attempt (re-running is safe per UUIDv7 idempotency); `error_message`
-remains the human-readable terminal detail. `deadline_at` expiry is classified as a
-retryable timeout when attempts remain, else terminal failure.
+as a fresh full attempt, **after the prior attempt's chunk rows and Qdrant points for this
+`run_id` are deleted** per the corrected re-execution protocol (§2.8.7 — chunk ids are
+random per insert, so re-execution is not inherently idempotent and requires the cleanup
+step); `error_message` remains the human-readable terminal detail. `deadline_at` expiry is
+classified as a retryable timeout when attempts remain, else terminal failure.
 
 ### 2.17 Observability (§2 topic 18)
 
@@ -541,6 +828,89 @@ P4e deliberately lands everything P4f needs, minus the streaming edges:
 - Retention/truncation surfacing (§5.2, §5.8) is designed in P4e so P4f only projects it.
 - Dependencies at P4f implementation time: `futures`, `tokio-stream` (PD-28 consequence).
 
+### 2.20 Worker fencing analysis (Revision 2, review B)
+
+Fencing must cover **every** write a worker performs, and the stores differ in what they
+can enforce. This section enumerates them and states honestly where fencing is complete
+and where it is only mitigated.
+
+**Write surfaces of an indexing attempt:**
+
+| Surface | Fencing mechanism | Completeness |
+| --- | --- | --- |
+| `indexing_runs` state/lease/counter updates | Conditional UPDATE with `WHERE id=$job AND worker_id=$w AND lease_epoch=$e AND status='running'` (§2.8.3) | **Complete.** A stale epoch matches zero rows; the write cannot land. |
+| `job_events` inserts | Emitted only inside the same fenced transaction as the state change (§2.14); a fenced-out worker emits nothing (§2.8.4) | **Complete.** No event can be written by a worker that no longer holds the lease. |
+| `code_chunks` inserts/deletes (PostgreSQL) | Performed inside transactions that first verify the fence (the same conditional UPDATE or a fence-check read in the same transaction) | **Complete** for PostgreSQL, subject to the transaction discipline of §4.3. |
+| Embedding computation | Stateless (provider call; no persisted side effects) | **Not applicable** — nothing to fence. |
+| **Qdrant point upserts** | **No database-side fence exists.** Qdrant has no transaction with PostgreSQL and no lease concept. | **Incomplete — mitigated, residual risk recorded below.** |
+
+**The Qdrant boundary (honest limitation).** A stale worker whose lease was reclaimed can
+still be mid-flight on a Qdrant upsert batch when its fence fails on the next PostgreSQL
+write. Concretely:
+
+- A stale worker **cannot overwrite the current attempt's points**: chunk point ids are
+  random UUIDv7 per insert (`src/chunks.rs:165`), so the reclaimed attempt's points have
+  different ids from the stale worker's in-flight points. Same-id overwrite is impossible.
+- A stale worker **can create orphan points** within the same payload scope (the points it
+  upserted before its fence failed). These orphans are bounded by the in-flight batch
+  count at the moment of lease loss, not by the whole job.
+- Orphans left this way satisfy the §7.6 three-condition deletion rule's preconditions
+  (id not in the expected set; no `code_chunks` row pointing at it; payload scope
+  matches) and are therefore **reconcilable by the future Incremental Indexing Stage 1
+  reconciliation**, which is not part of P4e. P4e does not implement that reconciliation.
+
+**Mitigations (recommended):**
+
+1. **Fence before each upsert batch.** The worker performs its fenced PostgreSQL chunk
+   insert for a batch *before* upserting that batch's points to Qdrant. If the fence
+   fails, the batch is abandoned before any Qdrant write for it.
+2. **Cleanup on reclaim.** The recovering attempt deletes the prior attempt's chunk rows
+   and their Qdrant points (§2.8.7), which removes the stale worker's committed points
+   for the same `run_id` in the common case.
+3. **Residual orphans are left to Stage 1.** Points created by a stale worker in the
+   window between its last successful fence and lease loss, whose rows were already
+   deleted by cleanup, are §7.6-true orphans; recording them as a known limitation for
+   the reconciliation stage is the honest disposition. Adding P4e-side orphan sweeping
+   was **rejected** as scope creep into Incremental Indexing Stage 1.
+
+**Rejected: fencing token in the Qdrant payload.** Embedding a `lease_epoch` (or `run_id`
+as a new payload field) into Qdrant points was considered and rejected: (a) it conflicts
+with the scope-level payload design and OD-9 (Deferred — no `run_id` payload field) in
+the incremental-indexing plan; (b) it would change the vector contract that the existing
+search/reconcile paths rely on; (c) Qdrant payload fields are not enforced at write time
+against a PostgreSQL lease, so it would be a convention, not a fence — false assurance.
+The fencing token stays database-side only (§2.8.5).
+
+### 2.21 Synchronous path compatibility (Revision 2, review C)
+
+The binding constraint (plan §5.4.1) is that the existing synchronous `POST .../index`
+and `IndexRepository` behavior remains available and unchanged for current clients. The
+Revision 1 text preserved the *client-visible* contract but did not specify how the
+synchronous path interacts with the new claim protocol. The corrected design:
+
+- **One claim point.** The synchronous path acquires the job through the **same** claim
+  protocol as the async worker (§2.7): it creates the run row (`pending`), claims it with
+  a per-request synthetic `worker_id` (a fresh UUIDv7), and executes inline. There is
+  exactly one place in the codebase where a run transitions `pending → running`, so
+  attempt counting, leasing, and fencing have a single definition.
+- **No dual execution.** Because the sync path claims the run before executing, an async
+  worker can never claim the same run concurrently (`status` is already `running`, and
+  `uq_indexing_runs_active` plus the claim predicate exclude it). A run is never executed
+  on both paths.
+- **Crash semantics.** If the process dies mid-sync-request, the run row is left
+  `running` with a stale lease; the startup/periodic sweeper (§2.8.6) reclaims it exactly
+  as for an async job. The synchronous *client* is gone (its connection died), but the
+  job's durable lifecycle continues under the job runtime — which is strictly better than
+  today's behavior, where a crash leaves a `running` row with no recovery at all.
+- **Client contract unchanged.** Response shapes, status codes, error codes, and the
+  `IndexRunResult` projection for the synchronous operations are byte-for-byte unchanged;
+  the new columns and events are invisible to existing clients. The OpenAPI document and
+  `proto_contract` pin are updated only for the *new* operations (§2.18), never for the
+  existing ones.
+- **Heartbeat during sync runs.** A long synchronous run heartbeats its lease from the
+  request task (progress already doubles as heartbeat, §2.8.1), so a slow-but-alive sync
+  run is never reclaimed mid-flight.
+
 ---
 
 ## 3. Phase 3 — Architectural constraints (preserved)
@@ -555,7 +925,9 @@ Every constraint below is binding on the P4e design above and on any future impl
 4. **No heavyweight reactive framework** (PD-28; Option C rejected by the owner).
 5. **Cancellation independence**: subscription disconnect ≠ request cancellation ≠ job
    cancellation (§2.9; architecture §8.5).
-6. **Sequence numbers support reliable replay**: per-job, gapless, monotonic (§2.11).
+6. **Sequence numbers support reliable replay**: per-job, gapless *allocation*,
+   monotonic, never reused; retention truncation of stored events is explicitly surfaced,
+   never silent (§2.11, §2.13).
 7. **At-least-once only**; exactly-once is not claimed; `(job_id, sequence)` dedup is the
    consumer contract (§2.12).
 8. **Transport types stay in adapters** (PD-27): no Axum/Tonic type in `application/` or
@@ -614,11 +986,18 @@ Constraints and indexes:
 | `leased_at` / `lease_expires_at` / `last_heartbeat_at` | `timestamptz` NULL | — |
 | `attempt` | `integer` NOT NULL | 0 |
 | `max_attempts` | `integer` NOT NULL | 3 (per-job override possible) |
+| `next_attempt_at` | `timestamptz` NULL | — |
 | `cancel_requested` | `boolean` NOT NULL | false |
 | `deadline_at` | `timestamptz` NULL | — |
 | `traceparent` | `varchar(255)` NULL | — |
 | `idempotency_key` | `varchar(128)` NULL | — |
 | `last_sequence` | `bigint` NOT NULL | 0 |
+
+`next_attempt_at` is the retry-backoff eligibility gate (§2.8.7): the claim predicate
+(§2.7) refuses any `pending` row whose `next_attempt_at` is in the future. It is a
+dedicated column because reusing `lease_expires_at` would conflate lease expiry (a
+recovery signal) with backoff (a scheduling signal). Existing rows read as NULL (always
+eligible), which is correct for pre-P4e runs.
 
 New indexes/constraints:
 
@@ -626,8 +1005,11 @@ New indexes/constraints:
   idempotency_key IS NOT NULL` — scope of the key (global vs per-repository) is **open**
   (§5.7); global is the recommendation because it simplifies replay semantics.
 - Partial index for claim/recovery scans:
-  `ix_indexing_runs_claim ON indexing_runs (created_at) WHERE status = 'pending'`, and
-  `ix_indexing_runs_lease ON indexing_runs (lease_expires_at) WHERE status = 'running'`.
+  `ix_indexing_runs_claim ON indexing_runs (created_at) WHERE status = 'pending'` (the
+  claim predicate additionally filters `next_attempt_at IS NULL OR next_attempt_at <=
+  now()` on top of this index), and
+  `ix_indexing_runs_lease ON indexing_runs (lease_expires_at) WHERE status = 'running'`
+  (the recovery sweep scans this index for expired leases).
 - `CHECK (attempt >= 0)`, `CHECK (last_sequence >= 0)`, `CHECK (lease_epoch >= 0)`.
 - **No change** to `ck_indexing_runs_status` values or the transition vocabulary — except
   the §2.5 note that `running → pending` (retry re-queue) becomes a legal application
@@ -662,31 +1044,60 @@ with progress committed between batches. This keeps lock contention bounded unde
 ### 4.4 Migration ordering and rollback
 
 - **Ordering:** a single new Alembic revision (proposed name `0002_durable_job_events`)
-  applied by the operator via `alembic upgrade head` **before** deploying a service
-  binary that uses the new columns (ADR-006: no auto-apply; migrate-then-deploy).
-  Existing `0001_baseline` databases upgrade in place; no backfill is required (all new
-  columns are nullable or defaulted; existing rows read as "no lease, attempt 0, no
-  cancel request, last_sequence 0").
+  applied by the operator via `alembic upgrade head`. Existing `0001_baseline` databases
+  upgrade in place; no backfill is required (all new columns are nullable or defaulted;
+  existing rows read as "no lease, attempt 0, no cancel request, no pending retry,
+  last_sequence 0").
 - **Rollback (`alembic downgrade`):** drops `job_events`, drops the new columns and
   indexes from `indexing_runs`. **Data-loss note:** downgrade destroys event history and
   lease/cancellation state; this must be stated in the migration docstring. A
   downgrade while jobs are active would orphan in-flight work — the downgrade procedure
   should require a drained queue (operator-checked), recorded in the migration runbook.
-- **Compatibility:** additive-only means the *old* service binary keeps working against
-  the new schema (it ignores new columns) — safe for mixed-version deploys and for the
-  Python service, which never reads the new columns. The *new* binary requires the new
-  schema, which the schema gate enforces (§4.5).
+- **Compatibility (corrected — Revision 1 was wrong here).** Revision 1 claimed "the old
+  service binary keeps working against the new schema (it ignores new columns) — safe for
+  mixed-version deploys". That is **false** under the current gates: both the Rust gate
+  (`src/pg.rs:19`) and the Python gate pin `EXPECTED_SCHEMA_REVISION = "0001_baseline"`
+  with **exact-equality, fail-closed** comparison (§4.5, verified in source). Applying
+  `0002` moves `alembic_version` to `0002_...`, which makes every *currently deployed*
+  binary — Rust **and** Python — report `schema_incompatible` and fail closed on every
+  database-dependent operation. The new columns being ignorable is irrelevant: the gate
+  rejects the revision before any query runs. There is therefore **no zero-downtime
+  mixed-version ordering** available without a gate change.
+- **Required deployment sequence (recommended; maintenance window):**
+  1. Stop the Rust Core and Python service (drain in-flight work; the queue should be
+     empty or near-empty since P4e jobs are new).
+  2. Operator runs `alembic upgrade head` (applies `0002_durable_job_events`).
+  3. Deploy the updated binaries — Rust with the bumped `EXPECTED_SCHEMA_REVISION` pin
+     and the new job code, Python with its updated gate pin (§4.5).
+  4. Start the services; verify the gate reports compatible and the new operations
+     respond.
+  The window is bounded by deploy time, not by data movement (the migration is additive
+  DDL). A rolling/mixed-version deploy is **not** safe under exact-match gates and must
+  not be attempted unless the gate change below is approved first.
+- **Alternative (owner decision, not assumed):** relax both gates from exact-equality to
+  **range acceptance** (accept `0001_baseline ≤ version ≤ 0002_...`), which would allow
+  old-but-range-compatible binaries to run against the new schema and enable a
+  rolling deploy. This is a **code change in both services** and requires explicit owner
+  approval; until then the maintenance-window sequence above is the only safe ordering.
+  Recorded as an open decision (§5.13).
 
 ### 4.5 Schema-gate impact (important, cross-service)
 
-- **Verified:** Rust pins `EXPECTED_SCHEMA_REVISION = "0001_baseline"` (`src/pg.rs:19`);
-  the Python `SchemaGate` pins its own expected revision the same way (ADR-006).
+- **Verified (Revision 2, re-confirmed in source):** Rust pins
+  `EXPECTED_SCHEMA_REVISION = "0001_baseline"` (`src/pg.rs:19`); the Python
+  `SchemaGate` (`services/code-memory/src/code_memory/database/schema.py:19`) pins the
+  same constant. **Both comparisons are exact-equality and fail closed**; a
+  multiple-heads `alembic_version` is also treated as incompatible. Neither gate accepts a
+  range of revisions today.
 - Applying `0002` changes `alembic_version` to `0002_...`, which makes the **current**
-  binaries' gates report incompatible and fail closed. Therefore the revision bump and
-  the gate-pin update in **both** services must ship together with the migration in the
-  deploy sequence. This is a code change inside the P4e implementation authorization —
-  it is called out here because it is the single most likely way a schema rollout breaks
-  a running deployment.
+  binaries' gates (Rust **and** Python) report incompatible and fail closed on every
+  database-dependent operation. Therefore the revision bump and the gate-pin update in
+  **both** services must ship together with the migration in the deploy sequence, and the
+  deployment must use the maintenance-window ordering in §4.4 (stop → migrate → deploy →
+  start). This is a code change inside the P4e implementation authorization — it is
+  called out here because it is the single most likely way a schema rollout breaks a
+  running deployment. A rolling/mixed-version deploy is only possible if the gate is
+  first relaxed to range acceptance, which is an owner decision (§4.4, §5.13).
 - Python's gate pin update is a Python **source** change; it is listed under
   implementation authorization, not performed by this task, and does not touch Python
   behavior beyond the expected-revision constant.
@@ -768,7 +1179,7 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   supersede it within a time window).
 - **A:** simplest, fully auditable; cost: table growth proportional to progress volume.
   **B:** bounded growth; sequences stay gapless because coalescing happens *after* the
-  decision to emit (no gaps — the worker simply emits less often); clients can detect
+  decision to emit (gapless allocation — the worker simply emits less often); clients can detect
   skipped updates only via counters, not sequences. **C:** smallest table; cost:
   "skipped" is invisible and sequence semantics get subtle.
 - **Recommendation:** **B** — coalesce at the producer by emitting `JobProgress` at a
@@ -896,6 +1307,22 @@ of the recommendation** — the owner should either acknowledge the equivalence 
 the separate outbox table. Postponing costs nothing immediately; implementing with the
 wrong choice would require a schema re-list under ADR-006.
 
+### 5.13 Schema-gate strictness vs deploy strategy *(new in Revision 2)*
+
+- **Context.** Both schema gates are exact-equality and fail closed (§4.5), so applying
+  `0002` forces a maintenance-window deploy (§4.4). A rolling/mixed-version deploy is
+  impossible without changing the gates.
+- **Alternatives:** (A) keep exact-equality gates and accept the maintenance-window
+  deploy (recommended for P4e — simplest, no gate semantics change); (B) relax both
+  gates to range acceptance (`0001_baseline ≤ version ≤ 0002_...`) to enable rolling
+  deploys; (C) introduce a versioned gate protocol (gates advertise supported ranges) —
+  heavier, deferred.
+- **Recommendation:** **A** for P4e. The migration is additive DDL with no backfill, so
+  the maintenance window is bounded by deploy time. Revisit B/C only if operational
+  pressure for zero-downtime schema rollouts materializes.
+- **Postponement cost:** none for P4e if A is accepted. Choosing B later is an additive
+  code change in both services (gate comparison logic), not a schema change.
+
 ---
 
 ## 6. Phase 6 — P4e / P4f implementation plan
@@ -908,12 +1335,12 @@ is authorized by this document.**
 
 | ID | Task | Depends on | Schema approval? | Acceptance criteria (measurable) |
 | --- | --- | --- | --- | --- |
-| E0 | Owner decisions on §5 items needed before code: coalescing (§5.1), retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12) | — | No | Each item has a recorded owner decision; no recommendation is treated as approved by silence |
-| E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; old binary still functions against new schema; gate tests pass both directions (§4.7.2) |
-| E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3; new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
-| E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequences under concurrency, fencing rejects stale epochs, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays (§4.7.1) |
-| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with backoff, deadline, startup + periodic recovery sweep | E3, E0(§5.4–§5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts, exactly one terminal event; worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
-| E5 | Async indexing bridge: wire `RepositoryIndexer` into a worker-executed job; synchronous `POST .../index` behavior **unchanged** | E4 | No | Existing synchronous integration tests pass unchanged; new async path produces the same terminal `IndexRunResult` shape; partial progress visible via run query mid-run |
+| E0 | Owner decisions on §5 items needed before code: coalescing (§5.1), retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12), gate strictness/deploy strategy (§5.13) | — | No | Each item has a recorded owner decision; no recommendation is treated as approved by silence |
+| E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`, §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
+| E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3 and obeys the §2.3 contract rules (closed catalog, additive payloads, required/optional split, 4 KB cap); new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
+| E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
+| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); reclaim cleanup deletes prior chunk rows + points (§2.8.7) | E3, E0(§5.4–§5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
+| E5 | Async indexing bridge: wire `RepositoryIndexer` into a worker-executed job; synchronous `POST .../index` behavior **unchanged** and routed through the same claim protocol with a synthetic worker id (§2.21) | E4 | No | Existing synchronous integration tests pass unchanged; a sync run is never concurrently claimable by a worker (test); crashed sync request is recovered by the sweep (§2.21); new async path produces the same terminal `IndexRunResult` shape; partial progress visible via run query mid-run |
 | E6 | REST + gRPC job operations (§2.18): submit, get, list, cancel, poll events; OpenAPI + proto updated in the same commit | E3, E5 | No | `rest_contract` and `proto_contract` extended and green; `transport_conformance` fixtures cover submit/get/cancel/poll parity across both transports (same stable codes, §7.4 projections) |
 | E7 | Verification and failure testing pass: §4.7 suites, retention tests (if §5.2 decided), full gated run | E1–E6 | No | All ungated tests pass; gated suites pass except the known pre-existing reconcile failure (§1.1); crash/recovery/retention tests demonstrated |
 
@@ -941,16 +1368,26 @@ incremental-indexing ownership/deletion rules; or any owner-decision status chan
 
 ## 7. Implementation authorization checklist (owner)
 
-- [ ] Review and accept (or request changes to) this readiness document.
+- [ ] Review and accept (or request changes to) this readiness document, **Revision 2**
+      (including the §9 design-review findings and their resolutions).
+- [ ] Confirm the **one state-machine addition** — `running → pending` retry re-queue
+      (§2.5) — as an explicit design decision, including its `src/runs.rs` code change and
+      the invariant that no schema CHECK change is required.
 - [ ] Decide the §5 open items needed before implementation: **§5.1 coalescing, §5.2
       retention, §5.3 payload cap, §5.4 retry policy, §5.5 lease defaults, §5.6
-      cancellation race, §5.7 idempotency scope, §5.12 outbox disposition** (§5.8–§5.11
-      may be deferred to P4f/operations, except §5.8 which gates P4f).
+      cancellation race, §5.7 idempotency scope, §5.12 outbox disposition, §5.13 gate
+      strictness / deploy strategy** (§5.8–§5.11 may be deferred to P4f/operations, except
+      §5.8 which gates P4f).
 - [ ] Authorize **P4e implementation** (tasks E2–E7), noting E1's schema dependency.
 - [ ] **Separately**, authorize the **`0002` migration under ADR-006** with the explicit
-      change list in §4.8 (table, columns, indexes, gate-pin updates, deploy ordering).
+      change list in §4.8 (table, columns incl. `next_attempt_at`, indexes, gate-pin
+      updates, deploy ordering per §4.4).
 - [ ] Confirm the synchronous `POST .../index` compatibility constraint (plan §5.4.1) is
-      preserved in the authorized implementation scope.
+      preserved in the authorized implementation scope, including the §2.21 same-claim-
+      protocol design for the synchronous path.
+- [ ] Acknowledge the **residual Qdrant fencing limitation** (§2.20): stale workers can
+      create bounded orphan points that are deferred to Incremental Indexing Stage 1
+      reconciliation; no P4e-side orphan sweeping is implemented.
 - [ ] After P4e acceptance, authorize **P4f** (F1–F3) with the §5.2/§5.8 retention
       decisions recorded.
 - [ ] Confirm nothing in this document changed any status: PD-6 Deferred; PD-25 unapproved;
@@ -977,6 +1414,64 @@ Verified against `main` @ `2454d62` at authoring time:
   migration, database, Qdrant, Redis, Compose, or Dashboard artifact was created,
   modified, or executed.** No owner-decision status changed. The only repository changes
   are documentation files.
+
+**Revision 2 verification (2026-12-27, baseline `ceb74c4`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == ceb74c4`
+  (`docs: prepare P4e durable jobs implementation readiness`), clean working tree.
+  `ceb74c4` is documentation-only; no file under `services/` differs between `2454d62`
+  and `ceb74c4`, so all §1 source facts remain valid at the Revision 2 baseline.
+- `src/runs.rs:29-35` transition map re-read: `pending → [running, failed, cancelled]`,
+  `running → [succeeded, failed, cancelled]`, terminal admits nothing; `running → pending`
+  is rejected today. `transition()` re-read: read-then-unconditional-UPDATE, no
+  optimistic-concurrency predicate — the basis for the §2.5 invariant 1 and §2.14
+  conditional-UPDATE requirement.
+- `src/chunks.rs:165` re-read: chunk ids are random `Uuid::now_v7()` per insert;
+  combined with `uq_code_chunks_run_ordinal` unique `(run_id, ordinal)` in
+  `0001_baseline.py`, this falsifies the Revision 1 "UUIDv7 idempotency" claim and
+  motivates the §2.8.7 cleanup step.
+- `src/indexing.rs` pipeline re-read: claim-adjacent flow (`create_run` → `start_run` →
+  batch flush), Qdrant point id = chunk id, PostgreSQL-first write order — the basis for
+  the §2.20 fencing analysis.
+- `src/application/service.rs:94-118` re-read: synchronous index flow — the basis for
+  §2.21.
+- Schema gates re-read in source: `src/pg.rs:19` and
+  `services/code-memory/src/code_memory/database/schema.py:19` both pin
+  `EXPECTED_SCHEMA_REVISION = "0001_baseline"` with exact-equality fail-closed comparison
+  — the basis for the §4.4/§4.5 deployment-ordering correction and §5.13.
+- Incremental-indexing plan §7.6 deletion rule and OD-8 (APPROVED) / OD-9 (DEFERRED)
+  re-confirmed present and **unmodified**; §2.20 references them without change.
+- Revision 2 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No
+  owner-decision status changed; no recommendation was converted to an approval.
+
+---
+
+## 9. Design-review findings and resolutions (Revision 2)
+
+This section records the owner-review findings (1–4) and concurrency reviews (A–F), each
+with its resolution and any remaining limitation. Nothing here changes an owner-decision
+status; every resolution below is a **Recommendation** pending the §7 checklist.
+
+| # | Finding / review | Resolution (section) | Remaining limitation |
+| --- | --- | --- | --- |
+| 1 | §2.4 claimed "no state-machine change" while §2.5/E3 required `running → pending`; the claim and the plan contradicted each other. | §2.4 retracted; §2.5 now carries the complete transition table, the single new edge, and five invariants; §4.1 confirms no CHECK-constraint change is needed (values, not transitions); E3 task updated. `src/runs.rs` transition-map change is an ordinary implementation-authorization item (§4.8). | The new edge still requires owner confirmation (§7) and the `src/runs.rs` code change at implementation time. |
+| 2 | Attempt counting double-incremented: the claim SQL and the recovery sweep both did `attempt+1`, so one logical execution could consume two attempts and `max_attempts` could be exhausted before the job ran its allowed number of times. | §2.8.2 contract: `attempt` starts at 0; **the claim is the sole increment site**; re-queue and recovery never increment; `max_attempts` bounds *claims*, checked at the re-queue and terminal-failure decision points; events record the claim attempt (sweeper events record the interrupted attempt). Worked examples included. | None identified; the contract is enforced by the single-increment SQL sites in §2.7/§2.8.3. |
+| 3 | Retry/recovery behavior was underspecified: it was unclear which of `JobAttemptFailed` vs `JobRecovered` a given failure emits, and whether a stale worker could emit a competing event. | §2.8.3 exhaustive seven-case table (retryable failure, non-retryable failure, attempts exhausted, crash, lease expiry, expiry-with-no-attempts, stale-worker-wakes); §2.8.4 event-ownership rules. Mutual exclusivity is structural: a fenced-out worker emits nothing, so only the sweeper's `JobRecovered` can exist for a reclaimed attempt. | None identified; E4 acceptance criteria now test the exclusivity directly. |
+| 4 | §2.11 claimed sequences have "no gaps" unconditionally, which collided with retention pruning (§2.13/§5.2) that deletes old event rows. | §2.11 distinguishes gapless **allocation** (never reused, monotonic, lock-scoped) from storage **truncation** (retention may remove a prefix); read path exposes `earliest_retained_sequence`; §2.13 makes the run row the source of truth for state so pruning can never make state ambiguous; truncation is surfaced explicitly via `events_retention_truncated` (§4.6/§5.8). | Exact retention window and terminal-event retention remain open (§5.2); P4f must project the truncation flag. |
+| A | Retry backoff had no dedicated column; reusing `lease_expires_at` conflated lease expiry (recovery signal) with not-yet-eligible (scheduling signal). | §2.8.7 + §4.1: dedicated `next_attempt_at timestamptz NULL` column; claim predicate gates eligibility on it; exponential backoff `30s × 2^(attempt-1)` capped at 10m (recommended, open §5.4). Lease-column reuse explicitly rejected. | Backoff constants are recommendations pending §5.4. |
+| B | Worker fencing was asserted for "every worker write" but Qdrant upserts have no database-side fence; the claim was incomplete. | §2.20 enumerates all write surfaces: PostgreSQL state/events/chunks are fully fenced; embedding is stateless; **Qdrant is fenced only by mitigation** — fence-before-each-batch, reclaim cleanup deletes prior rows+points, and residual orphans are §7.6-true and deferred to Stage 1 reconciliation. Stale workers cannot overwrite the current attempt's points (random chunk ids differ). `lease_epoch`/`run_id` in the Qdrant payload rejected (conflicts with scope-level payload/OD-9 and the vector contract; convention, not fence). | **Residual limitation (accepted, recorded):** a stale worker can create bounded orphan Qdrant points in the window between its last successful fence and lease loss; cleanup removes the common case; true orphans wait for Stage 1. Owner acknowledgment requested (§7). |
+| C | The synchronous path's interaction with the new claim protocol was unspecified; risk of a run executing on both paths or of attempt counting diverging. | §2.21: the sync path acquires through the **same** claim protocol with a per-request synthetic `worker_id` (single claim point); `uq_indexing_runs_active` + claim predicate prevent dual execution; a crashed sync request is recovered by the sweep; client-visible contract unchanged. E5 acceptance criteria test it. | None identified. |
+| D | §4.4 claimed additive-only means old binaries keep working against the new schema — false under exact-equality fail-closed gates in **both** services. | §4.4 corrected: applying `0002` makes current Rust **and** Python binaries fail closed; required deploy sequence is a maintenance window (stop → migrate → deploy updated binaries with bumped pins → start); rolling deploy only possible after a gate change, recorded as open decision §5.13 (recommendation: keep exact gates, accept the window). | Deployment window is a real operational cost; §5.13 decides whether to invest in range-acceptance gates. |
+| E | The event contract lacked explicit rules for catalog closure, payload evolution, required/optional fields, unknown-event handling, and size caps. | §2.3 "Event contract rules": closed additive catalog; versioned additive-only payloads; readers skip unknown `event_type`/`schema_version`; required vs optional envelope split; 4 KB cap as producer error; no transport types; attempt attribution. E2 acceptance criteria reference them. | None identified. |
+| F | Transaction boundaries were listed but not analyzed for races and crash windows (submit/claim/progress/retry/recovery/cancel/terminal). | §2.14 per-transaction analysis: READ COMMITTED sufficient; concurrency control is row locks + conditional predicates with single-row lock scope; eight race/crash windows tabulated with their safety arguments; state+event commit atomically in one transaction (the property replacing the outbox window). | None identified; §4.3 lock-scope rule and §4.7 gated tests enforce it. |
+
+**Corrections also applied beyond the numbered findings:** §2.16 re-execution-safety
+reference fixed (was "UUIDv7 idempotency"); §2.7 claim SQL corrected (backoff predicate,
+lease predicate removed, sole-increment note); §4.1 claim-index note updated for
+`next_attempt_at`; §6.1 E0–E5 acceptance criteria aligned with the corrected design; §7
+checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknowledgment).
 
 ---
 
