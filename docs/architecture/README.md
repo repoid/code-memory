@@ -32,6 +32,7 @@ strict ownership isolation, and PostgreSQL as the authoritative store backed by 
 | [incremental-indexing-plan.md](incremental-indexing-plan.md) | Incremental indexing & snapshot consistency plan (design only; revised in place) |
 | [rust-core-stage-c-notes.md](rust-core-stage-c-notes.md) | Rust Core Stage C implementation notes, HTTP surface, error mapping, and recorded Python divergences |
 | [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) | Canonical consolidated architecture: approved REST/gRPC transports (PD-26), shared application layer (PD-27), reactive durable events (PD-28), Dashboard framework policy and communication boundaries (PD-29), and canonical application contracts vs OpenAPI/Protobuf transport roles |
+| [rust-core-p4e-durable-jobs-readiness.md](rust-core-p4e-durable-jobs-readiness.md) | P4e implementation-readiness review: shared application events and durable async jobs — verified current state, proposed design, database model, unresolved decisions, and P4e/P4f sequencing (documentation only; no implementation or migration) |
 
 ## System context (grounded in the current repository)
 

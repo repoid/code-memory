@@ -22,6 +22,7 @@ owner-decision status changed; PD-6 remains **Deferred**. Documentation-only.
 - [provider-independent-execution-path-plan.md](provider-independent-execution-path-plan.md) — vector contract.
 - [incremental-indexing-plan.md](incremental-indexing-plan.md) — OD register and §7.6 deletion rule.
 - [retrieval-efficiency-and-context-optimization.md](retrieval-efficiency-and-context-optimization.md) — retrieval controls.
+- [rust-core-p4e-durable-jobs-readiness.md](rust-core-p4e-durable-jobs-readiness.md) — P4e implementation-readiness review (documentation only).
 
 ---
 
