@@ -3,6 +3,9 @@
 .env
 .env.*
 !.env.example
+
+# Kilo local config (contains plaintext API keys)
+/.kilo/kilo.jsonc
 *.pem
 *.key
 *.p12
