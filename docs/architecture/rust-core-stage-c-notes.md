@@ -230,3 +230,31 @@ relative to the Stage C source described above.
   fixed here, because P4a is behaviour-preserving.
 - **Not changed.** Wire contracts, domain services, schema, migrations, Python source, dependencies,
   and every owner-decision status. P4b–P4f remain unauthorized.
+## 10. Post-Stage-C update: P4b REST/OpenAPI contract hardening (PD-26)
+
+P4b specified and tested the REST wire contract without changing any behaviour. The full record is in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§5.1 (spec location and maintenance policy), §13.2 (contract tests), and §15.4 (verification record);
+this section summarises what landed.
+
+- **OpenAPI 3.1 document.** `openapi/code-memory-rest.openapi.json` (new directory) is a
+  hand-maintained, explicitly checked-in transport contract covering all 8 production paths / 10
+  operations, the application error schema, and the documented Axum framework rejections
+  (400/415/422). All 71 internal `$ref`s resolve. No OpenAPI generation dependency was added;
+  explicit maintenance is the documented policy (architecture doc §7.1.2 permits it, and
+  `tests/rest_contract.rs` prevents silent drift in both directions).
+- **Contract test suite.** `tests/rest_contract.rs` (9 tests): structural validation of the
+  document, parity between the spec route table and `transport::rest::router`, live-router probe of
+  every documented route, exact error/rejection body assertions, and a `CODE_MEMORY_TEST_DATABASE_URL`-gated
+  test asserting live success responses carry exactly the documented schema keys.
+- **Keep-in-sync note.** `transport::rest::router`'s doc comment now names the spec file and the
+  test suite that fail on drift.
+- **Verification.** `cargo fmt --check`, `cargo check --all-targets`, and
+  `cargo clippy --all-targets -- -D warnings` are clean; 104 tests pass ungated. Gated:
+  `rest_contract` 9/9 including the PG-backed drift test; `integration_pg` 3/4 with only the
+  pre-existing `reconcile_classifies_backend_points_against_postgres` failure recorded in §9.
+- **Not changed.** Handlers, DTOs, error mapping, routes, statuses, response bodies, domain
+  services, schema, migrations, Python source, dependencies, and every owner-decision status.
+  Versioning prefixes, cursor pagination, and idempotency keys remain unimplemented future rules
+  (architecture doc §5.2–§5.4); P4b deliberately preserved the existing surface. P4c–P4f remain
+  unauthorized.

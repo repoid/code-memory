@@ -1,0 +1,1733 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Code Memory Rust Core REST API",
+    "version": "0.1.0",
+    "description": "REST transport for the Code Memory Rust Core. The REST layer is a thin adapter over the shared application service (`ApplicationService`); handlers parse identifiers, convert wire bodies into application commands and queries, call exactly one use case, and render the serialized result. No business logic lives in handlers, and no Axum or HTTP type crosses into the application or domain layers.\n\n## Role and protocol\nThis document specifies the JSON-over-HTTP surface only. Per PD-26 (rev 2) the wire contract is JSON; Protobuf payloads are a separate, versioned gRPC concern specified apart from this REST contract. The route table is owned by `transport::rest::router`; this specification is maintained by hand and drift-validated by `tests/rest_contract.rs`, which asserts the documented operations match the production router in both directions.\n\n## Authentication and versioning\nNo authentication or authorization is implemented yet (PD-4 / OQ-1 pending). The service is intended for private-network deployment only; do not expose it publicly until an auth decision lands. The API is pre-1.0 and unversioned. Compatibility policy: additive changes (new optional fields, new endpoints, new enum members that clients tolerate) are non-breaking; removals, renames, type changes, status-code changes, and validation tightenings are breaking and require a versioned prefix (for example `/v1/`) per the platform evolution plan. Timestamps are RFC 3339 / ISO 8601 UTC; identifiers are UUIDs.\n\n## Pagination\nList endpoints (`GET /projects`, `GET /projects/{project_id}/repositories`) return complete collections with no pagination parameters and stable ordering: projects by `slug`, repositories by `name`. Semantic search (`POST /projects/{project_id}/search`) accepts an optional `limit` (1..=50, default 10) and returns hits in descending score order. Cursor-based pagination is a target capability, not implemented in this contract.\n\n## Idempotency\nNo idempotency keys are accepted. Re-running `POST .../index` for the same repository and branch is de-duplicated at the application layer: a concurrent or already-active run is rejected with `409 active_run_exists` rather than starting a second run. All other operations are single-write registry mutations or reads.\n\n## Error contract\nEvery application failure is rendered as `{\"status\":\"error\",\"error_code\":\"<stable code>\",\"message\":\"<category-safe text>\"}`. The `error_code` vocabulary is shared with the Python MCP layer. The failure category maps to an HTTP status as follows:\n\n| Category | HTTP status |\n| --- | --- |\n| NotFound | 404 |\n| Conflict | 409 |\n| InvalidInput | 422 |\n| Unavailable | 503 |\n| Internal | 500 |\n\nMessages never carry credentials or driver text.\n\n## Framework rejections\nAxum-level rejections are documented here because they are part of the observable wire behavior, but they are framework responses, not application errors, and carry plain-text bodies (not the JSON error contract above):\n\n- Malformed JSON request body -> `400` with body `Failed to parse the request body as JSON`.\n- JSON body that deserializes into the wrong target type -> `422` with a plain-text body beginning `Failed to deserialize the JSON body into the target type`.\n- Missing or wrong `Content-Type: application/json` on a body-bearing route -> `415` with body `Expected request with \\`Content-Type: application/json\\``.\n- Unknown path -> `404` with an empty body (a routing miss, distinct from an application `404 project_not_found_error`).\n- Known path with the wrong method -> `405`.\n\nBecause a body-deserialization failure can surface as either a JSON `422` (application `tool_input_error`) or a plain-text `422` (Axum `JsonDataError`), the `422` response on body-bearing operations declares both `application/json` and `text/plain` media types.\n\n## Spec maintenance\nThis file is maintained explicitly (no generator), which PD-26 (rev 2) permits, and is protected from drift by `tests/rest_contract.rs`. When a route, request field, response field, status code, or reachable `error_code` changes, update this document in the same change."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Same-origin REST base path. The service serves routes at the root; no version prefix is applied pre-1.0."
+    }
+  ],
+  "tags": [
+    {
+      "name": "health",
+      "description": "Liveness and readiness probes."
+    },
+    {
+      "name": "projects",
+      "description": "Project registry read and create operations."
+    },
+    {
+      "name": "repositories",
+      "description": "Repository registry read, list, and register operations."
+    },
+    {
+      "name": "indexing",
+      "description": "Repository indexing run operations."
+    },
+    {
+      "name": "search",
+      "description": "Semantic code search operations."
+    }
+  ],
+  "paths": {
+    "/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "operationId": "healthLive",
+        "summary": "Liveness probe",
+        "description": "Always returns 200 while the process is serving. Carries no dependency state.",
+        "responses": {
+          "200": {
+            "description": "Service process is alive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Liveness"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "operationId": "healthReady",
+        "summary": "Readiness probe",
+        "description": "Reports whether every dependency client is ready. Returns 200 when ready and 503 otherwise. This endpoint never returns an application error body; it only reports dependency state.",
+        "responses": {
+          "200": {
+            "description": "All dependencies are ready.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "One or more dependencies are not ready.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Readiness"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "createProject",
+        "summary": "Create a project",
+        "description": "Registers a new project. The slug must match `^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$` (3..=64 characters). Validation runs before any database access, so an invalid slug produces a JSON 422 without touching the registry.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Project created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/JsonSyntaxRejection"
+          },
+          "409": {
+            "description": "A project with this slug already exists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "project_slug_conflict_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/MissingContentTypeRejection"
+          },
+          "422": {
+            "description": "Invalid input. Either an application `invalid_registry_input_error` (JSON body) or an Axum body-deserialization failure (plain-text body).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "invalid_registry_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonDataRejectionBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "listProjects",
+        "summary": "List projects",
+        "description": "Returns all projects ordered by `slug`. No pagination parameters.",
+        "responses": {
+          "200": {
+            "description": "Project list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectListEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "operationId": "getProject",
+        "summary": "Get a project",
+        "description": "Returns one project by id. A non-UUID `project_id` produces a JSON 422 `tool_input_error` rather than a routing miss.",
+        "responses": {
+          "200": {
+            "description": "Project found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No project with this id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "project_not_found_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (`tool_input_error` for a non-UUID identifier).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}/repositories": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "repositories"
+        ],
+        "operationId": "registerRepository",
+        "summary": "Register a repository",
+        "description": "Registers a repository under a project. `remote_url` is required (local-only registration is not approved; OQ-9 pending) and must be at most 2048 characters and normalize to a canonical `org/repo` key without credentials, query, or fragment. `name` defaults to the last canonical segment when omitted. `local_path`, when provided, must be absolute and inside the configured workspace root. Validation runs before any database access.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryRegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Repository registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/JsonSyntaxRejection"
+          },
+          "404": {
+            "description": "The parent project does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "project_not_found_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The canonical identity is already registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "repository_identity_conflict"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/MissingContentTypeRejection"
+          },
+          "422": {
+            "description": "Invalid input. Application validation errors (JSON body) or an Axum body-deserialization failure (plain-text body).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "invalid_canonical_key_error",
+                            "invalid_local_path_error",
+                            "invalid_registry_input_error",
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonDataRejectionBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "repositories"
+        ],
+        "operationId": "listRepositories",
+        "summary": "List repositories in a project",
+        "description": "Returns all repositories in the project ordered by `name`. No pagination parameters. The parent project is resolved first, so an unknown `project_id` yields `404 project_not_found_error`.",
+        "responses": {
+          "200": {
+            "description": "Repository list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryListEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The parent project does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "project_not_found_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (`tool_input_error` for a non-UUID identifier).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}/repositories/{repository_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        },
+        {
+          "$ref": "#/components/parameters/RepositoryId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "repositories"
+        ],
+        "operationId": "getRepository",
+        "summary": "Get a repository",
+        "description": "Returns one repository scoped to the given project. A repository that does not exist, or exists under a different project, yields the same `404 repository_not_found_error`. A non-UUID identifier produces a JSON 422 `tool_input_error`.",
+        "responses": {
+          "200": {
+            "description": "Repository found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No repository with this id in this project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "repository_not_found_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (`tool_input_error` for a non-UUID identifier).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}/repositories/{repository_id}/index": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        },
+        {
+          "$ref": "#/components/parameters/RepositoryId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "indexing"
+        ],
+        "operationId": "indexRepository",
+        "summary": "Index a repository",
+        "description": "Starts or accounts for an indexing run over the repository's checkout. `branch` is optional and defaults to the repository's default branch. A concurrent or already-active run for the same repository and branch is rejected with `409 active_run_exists`. A failed run is still reported with HTTP 200 and `run_status: \"failed\"`; the run outcome carries every accounted failure.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryIndexRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Indexing run completed or failed; inspect `run_status`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexRunEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/JsonSyntaxRejection"
+          },
+          "404": {
+            "description": "The repository or requested branch does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "repository_not_found_error",
+                            "branch_not_found_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A state conflict rejected the run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "active_run_exists",
+                            "branch_mismatch",
+                            "branch_already_exists_error",
+                            "branch_default_conflict_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/MissingContentTypeRejection"
+          },
+          "422": {
+            "description": "Invalid input. Application validation errors (JSON body) or an Axum body-deserialization failure (plain-text body).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "unsupported_branch_error",
+                            "invalid_run_input_error",
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonDataRejectionBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "indexing_error",
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency required by the run is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "local_path_unavailable_error",
+                            "git_repository_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/projects/{project_id}/search": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "search"
+        ],
+        "operationId": "searchCode",
+        "summary": "Semantic code search",
+        "description": "Runs a semantic search scoped to the project. `query` is required, non-empty after trimming, and at most 2000 characters. `limit` is optional (1..=50, default 10). Hits are resolved against PostgreSQL so only confirmed points are returned; `stale_dropped` counts vector-backend points PostgreSQL did not confirm.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Search completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/JsonSyntaxRejection"
+          },
+          "404": {
+            "description": "A scoped entity does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "project_not_found_error",
+                            "repository_not_found_error",
+                            "search_scope_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/MissingContentTypeRejection"
+          },
+          "422": {
+            "description": "Invalid input. Application validation errors (JSON body) or an Axum body-deserialization failure (plain-text body).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "invalid_search_query_error",
+                            "invalid_search_limit_error",
+                            "tool_input_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonDataRejectionBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal registry failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "registry_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "An embedding or vector dependency is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "error_code": {
+                          "enum": [
+                            "embedding_error",
+                            "vector_query_error"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Liveness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          }
+        }
+      },
+      "Readiness": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "ready",
+          "checks"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DependencyCheck"
+            }
+          }
+        }
+      },
+      "DependencyCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "status"
+        ],
+        "description": "One dependency's contribution to the readiness report. Only `name` and `status` are always present; the remaining members are populated by a specific dependency and omitted when not applicable (not nulled).",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "collections": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Vector backend, available: configured collections and their status."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Vector backend, unavailable: the error kind."
+          },
+          "message": {
+            "type": "string",
+            "description": "Vector backend or embedding provider, unavailable: the failure message."
+          },
+          "models_available": {
+            "type": "boolean",
+            "description": "Embedding provider, available: whether models are reachable."
+          },
+          "model_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Embedding provider, available: the number of models."
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "error_code",
+          "message"
+        ],
+        "description": "The structured application error body. `error_code` is a stable machine-readable code shared with the Python MCP layer; `message` is category-safe and never carries credentials or driver text.",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "error"
+            ]
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "JsonSyntaxRejectionBody": {
+        "type": "string",
+        "description": "Axum rejection body (plain text): `Failed to parse the request body as JSON: <underlying JSON error>`. Returned with HTTP 400; not the application error contract.",
+        "pattern": "^Failed to parse the request body as JSON: "
+      },
+      "JsonDataRejectionBody": {
+        "type": "string",
+        "description": "Axum rejection body (plain text): `Failed to deserialize the JSON body into the target type: <underlying error>`. Returned with HTTP 422; not the application error contract.",
+        "pattern": "^Failed to deserialize the JSON body into the target type: "
+      },
+      "MissingContentTypeRejectionBody": {
+        "type": "string",
+        "description": "Axum rejection body (plain text), a fixed string. Returned with HTTP 415; not the application error contract.",
+        "enum": [
+          "Expected request with `Content-Type: application/json`"
+        ]
+      },
+      "Project": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "display_name",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "description": "One registry project. Every field is always present; `description` is `null` when unset.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ProjectEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "project"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "project": {
+            "$ref": "#/components/schemas/Project"
+          }
+        }
+      },
+      "ProjectListEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "projects"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Project"
+            }
+          }
+        }
+      },
+      "Repository": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "project_id",
+          "canonical_key",
+          "remote_url",
+          "name",
+          "description",
+          "local_path",
+          "created_at",
+          "updated_at"
+        ],
+        "description": "One registry repository. Every field is always present; `remote_url`, `description`, and `local_path` are `null` when unset.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "canonical_key": {
+            "type": "string"
+          },
+          "remote_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RepositoryEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "repository"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "repository": {
+            "$ref": "#/components/schemas/Repository"
+          }
+        }
+      },
+      "RepositoryListEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "repositories"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Repository"
+            }
+          }
+        }
+      },
+      "IndexFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scope",
+          "reason"
+        ],
+        "description": "One accounted indexing failure or skip. `scope` and `reason` are always present; `path`, `record_id`, and `stage` are omitted from the serialization when absent (not nulled).",
+        "properties": {
+          "scope": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          }
+        }
+      },
+      "IndexRun": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "repository_id",
+          "repository_name",
+          "branch",
+          "commit_sha",
+          "run_id",
+          "run_status",
+          "files_discovered",
+          "files_indexed",
+          "files_skipped",
+          "chunks_persisted",
+          "vectors_synced",
+          "truncated",
+          "skipped_reasons",
+          "failures",
+          "failures_total",
+          "elapsed_ms"
+        ],
+        "description": "One indexing run outcome, including every accounted failure. A failed run is still reported with HTTP 200; inspect `run_status`.",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repository_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repository_name": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "run_status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "files_discovered": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "files_indexed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "files_skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunks_persisted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "vectors_synced": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "skipped_reasons": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexFailure"
+            }
+          },
+          "failures_total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "IndexRunEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "index"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "index": {
+            "$ref": "#/components/schemas/IndexRun"
+          }
+        }
+      },
+      "SearchHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "chunk_id",
+          "repository_id",
+          "repository_name",
+          "branch",
+          "commit_sha",
+          "file_path",
+          "start_line",
+          "end_line",
+          "language",
+          "score",
+          "snippet"
+        ],
+        "description": "One search hit, resolved through PostgreSQL. `language` is always present and `null` when unknown.",
+        "properties": {
+          "chunk_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repository_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repository_name": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer"
+          },
+          "end_line": {
+            "type": "integer"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "score": {
+            "type": "number"
+          },
+          "snippet": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchOutcome": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hits",
+          "stale_dropped"
+        ],
+        "description": "The authoritative hits plus the count of vector-backend points PostgreSQL did not confirm.",
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            }
+          },
+          "stale_dropped": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SearchEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "search"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "search": {
+            "$ref": "#/components/schemas/SearchOutcome"
+          }
+        }
+      },
+      "ProjectCreateRequest": {
+        "type": "object",
+        "description": "Create-project body. Unknown members are ignored (the DTO does not deny unknown fields). Optional members may be omitted or sent as `null`.",
+        "required": [
+          "slug",
+          "display_name"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+            "minLength": 3,
+            "maxLength": 64,
+            "description": "Project slug. Must match the pattern above (3..=64 characters, lowercase alphanumeric with internal hyphens, no leading/trailing hyphen). Violation yields 422 `invalid_registry_input_error`."
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Human-readable project name. Violation yields 422 `invalid_registry_input_error`."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional description; `null` when unset."
+          }
+        }
+      },
+      "RepositoryRegisterRequest": {
+        "type": "object",
+        "description": "Register-repository body. Unknown members are ignored. Optional members may be omitted or sent as `null`. `remote_url` is required: local-only registration is not approved (OQ-9 pending).",
+        "required": [
+          "remote_url"
+        ],
+        "properties": {
+          "remote_url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "Repository remote URL. Must be at most 2048 characters and normalize to a canonical `org/repo` key without credentials, query, or fragment. Violation yields 422 `invalid_registry_input_error` (length) or `invalid_canonical_key_error` (normalization)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "description": "Optional repository name; defaults to the last canonical segment when omitted. Violation yields 422 `invalid_registry_input_error`."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional description; `null` when unset."
+          },
+          "local_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096,
+            "description": "Optional local checkout path. When provided it must be absolute and inside the configured workspace root. Violation yields 422 `invalid_local_path_error`."
+          }
+        }
+      },
+      "RepositoryIndexRequest": {
+        "type": "object",
+        "description": "Index-repository body. Unknown members are ignored. The body itself is required, but every member is optional, so `{}` is valid.",
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional branch to index; defaults to the repository's default branch when omitted or `null`."
+          }
+        }
+      },
+      "SearchRequest": {
+        "type": "object",
+        "description": "Search body. Unknown members are ignored. Optional members may be omitted or sent as `null`.",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Search query. Must be non-empty after trimming and at most 2000 characters. Violation yields 422 `invalid_search_query_error`."
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional repository scope. When present it must be a UUID (a non-UUID value yields 422 `tool_input_error`); when omitted or `null` the search spans the whole project."
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional branch scope within the repository."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Optional maximum number of hits (1..=50, default 10). Violation yields 422 `invalid_search_limit_error`."
+          }
+        }
+      }
+    },
+    "parameters": {
+      "ProjectId": {
+        "name": "project_id",
+        "in": "path",
+        "required": true,
+        "description": "Project identifier. Must be a UUID; a non-UUID value produces a JSON 422 `tool_input_error`, not a routing miss.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "RepositoryId": {
+        "name": "repository_id",
+        "in": "path",
+        "required": true,
+        "description": "Repository identifier. Must be a UUID; a non-UUID value produces a JSON 422 `tool_input_error`, not a routing miss.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    "responses": {
+      "JsonSyntaxRejection": {
+        "description": "Axum rejection: the request body was not valid JSON. Plain-text body, not the application error contract.",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "$ref": "#/components/schemas/JsonSyntaxRejectionBody"
+            }
+          }
+        }
+      },
+      "MissingContentTypeRejection": {
+        "description": "Axum rejection: the request was missing `Content-Type: application/json`. Plain-text body, not the application error contract.",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "$ref": "#/components/schemas/MissingContentTypeRejectionBody"
+            }
+          }
+        }
+      }
+    }
+  }
+}

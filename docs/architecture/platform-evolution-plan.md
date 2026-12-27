@@ -849,12 +849,20 @@ architecture may proceed without Stage 0. P2 (semantic chunking) is independent 
 re-embedding. P4b and P4c are independent of each other once P4a lands and may proceed in parallel.
 
 **Phase status.** P4 is **partially implemented**: the Rust Core exists with domain services and a
-REST/JSON surface (Stage C), and **P4a (shared application layer extraction) is implemented and
+REST/JSON surface (Stage C), **P4a (shared application layer extraction) is implemented and
 completed** — handlers are thin REST adapters over a transport-independent `ApplicationService`
 (PD-27); every use case returns an application result contract from `src/application/results.rs`,
 and the production route table is owned by `transport::rest::router` (also the router integration
-tests serve; see `rust-core-stage-c-notes.md` §9 and the architecture doc §4.4). P4b–P4f are **not
-started**. P1 is
+tests serve; see `rust-core-stage-c-notes.md` §9 and the architecture doc §4.4) — and
+**P4b (REST/JSON/OpenAPI contract hardening) is implemented and completed**: the REST wire contract
+is specified by the hand-maintained OpenAPI 3.1 document
+`services/code-memory-rs/openapi/code-memory-rest.openapi.json` and validated in both directions by
+`tests/rest_contract.rs` (route-table parity, `$ref`/parameter resolution, documented error and
+framework-rejection bodies, and a PG-gated success-schema drift test). Error mapping is
+specified and tested; versioning, pagination, and idempotency remain **specified-but-unimplemented**
+future-evolution rules (architecture doc §5.2–§5.4) — the current surface has no URL version prefix,
+cursor pagination, or idempotency keys, and P4b deliberately preserved the existing behaviour rather
+than adding them. P4c–P4f are **not started**. P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate

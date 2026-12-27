@@ -344,6 +344,15 @@ contract. OpenAPI describes the **REST wire contract**; it is **not** independen
 application behaviour (§7.1). JSON payloads only — no Protobuf transcoding requirement for REST
 consumers.
 
+**Spec location and maintenance policy (P4b).** The Rust Core REST contract is
+`services/code-memory-rs/openapi/code-memory-rest.openapi.json`, an explicit hand-written OpenAPI 3.1
+document (informational `title`/`version` metadata; the canonical application contract remains §7.1's
+source of truth). Explicit maintenance was chosen over generator-first despite §7.1.2's
+generation-preference recommendation: the crate has no OpenAPI dependency, no generator exists, and
+`tests/rest_contract.rs` validates the document against the live router in both directions (spec
+route table vs. `transport::rest::router`; live responses vs. documented schemas), so drift fails the
+test suite rather than accumulating silently. The transport module carries a keep-in-sync note.
+
 ### 5.2 Versioning and compatibility
 
 - Version the surface with an URL prefix (`/v1/...`) so additive evolution does not break clients.
@@ -1102,10 +1111,17 @@ adapters, asserting equivalent application semantics rather than identical wire 
 
 ### 13.2 Contract tests
 
-- Validate REST responses against the OpenAPI document.
-- Validate gRPC messages against the `.proto` definitions.
+- Validate REST responses against the OpenAPI document. **Implemented (P4b):**
+  `tests/rest_contract.rs` asserts the spec's route table equals the canonical route table, every
+  `$ref` resolves, every path parameter is declared, the production router serves exactly the
+  documented routes (no undocumented route returns 200–405), application errors render the exact
+  `{"status","error_code","message"}` body, framework rejections render their documented 400/415/422
+  bodies, and — gated on `CODE_MEMORY_TEST_DATABASE_URL` — success-path response key sets equal the
+  documented schema properties.
+- Validate gRPC messages against the `.proto` definitions. Not yet implemented (P4c scope; see
+  §15.4 and `platform-evolution-plan.md`).
 - Assert that both transports report the **same stable application error codes** for the same
-  failure, differing only in transport status representation (§7.3, §7.4).
+  failure, differing only in transport status representation (§7.3, §7.4). Deferred to P4d.
 
 ### 13.3 Event and replay tests
 
@@ -1116,7 +1132,9 @@ surfaced rather than silent; and **subscription disconnect does not cancel the d
 ### 13.4 Existing suites
 
 Rust: `conformance.rs` (18), `integration_pg.rs` (4), `integration_qdrant.rs` (7),
-`qualification.rs` (5), plus lib unit tests — 82 passing at `cbd9dc0`.
+`qualification.rs` (5), `rest_contract.rs` (9, P4b), plus lib unit tests — 104 passing ungated at
+the P4b commit (lib 54, application 7, conformance 18, integration_pg 4 early-return,
+integration_qdrant 7, qualification 5, rest_contract 9).
 
 ### 13.5 Canonical-contract traceability (recommended)
 
@@ -1137,6 +1155,8 @@ owner authorization.
 
 - Rust Core Stage C (registry, runs, chunks, sync, indexing, search, reconcile).
 - Shared application layer and thin REST transport (P4a, PD-27) — see §4.4.
+- REST/OpenAPI contract hardening (P4b) — hand-maintained OpenAPI 3.1 document and
+  `tests/rest_contract.rs` validation suite (§5.1, §13.2, §15.4).
 - Rust vector-backend contract and Qdrant adapter.
 - Existing Axum HTTP/JSON surface.
 - Existing Python Core and MCP interface.
@@ -1144,9 +1164,9 @@ owner authorization.
 ### 14.2 Next architecture prerequisites
 
 The explicit Rust application/use-case façade (PD-27) is **no longer a prerequisite**: P4a
-implemented it (§4.4). Remaining:
+implemented it (§4.4). REST/OpenAPI contract hardening (P4b) is **implemented** (§5.1, §13.2,
+§15.4). Remaining:
 
-- REST/OpenAPI contract hardening (P4b).
 - Protobuf/gRPC contract specification (P4c).
 - Shared application event definitions (P4e); the application error taxonomy half landed with P4a.
 - Cross-transport conformance fixtures (P4d).
@@ -1272,6 +1292,35 @@ Verified on top of `af672b0`:
   `reconcile_classifies_backend_points_against_postgres` failure recorded in §15.2, untouched here.
 - No schema, domain-service, Python, dependency, or owner-decision change; P4b–P4f remain
   unauthorized.
+
+### 15.4 P4b completion record (REST/OpenAPI contract hardening)
+
+Verified on top of `80b0310`:
+
+- **OpenAPI 3.1 document.** `services/code-memory-rs/openapi/code-memory-rest.openapi.json` —
+  8 paths / 10 operations / 23 schemas / 2 parameters / 2 named responses, 71 internal `$ref`s, all
+  resolvable. Explicitly hand-maintained (zero new dependencies; §5.1 maintenance policy); no
+  generator added, matching the crate's no-OpenAPI-dependency posture.
+- **Spec validation suite.** `tests/rest_contract.rs` (9 tests): structural (document well-formed,
+  all `$ref`s resolve, path parameters declared for every placeholder, spec route table equals the
+  canonical route table), parity (the production `axum::serve` router answers every documented route
+  with a non-404 status on fast-fail inputs; no undocumented route is served — `POST /health/live`
+  empirically 405s), error contract (application errors render the exact
+  `{"status":"error","error_code","message"}` body for `invalid_search_query_error` and
+  `tool_input_error`; framework rejections render their documented 400/422/415 bodies), and a
+  `CODE_MEMORY_TEST_DATABASE_URL`-gated drift test asserting live success-path response key sets
+  equal the documented schema properties for `ProjectEnvelope` and nested `Project`.
+- **Behaviour preserved.** No handler, DTO, error-mapping, route, status-code, or body change: the
+  spec documents the existing wire contract, including Axum framework-level rejection statuses.
+  `transport/rest/mod.rs` gained a keep-the-spec-in-sync doc note only.
+- `cargo fmt --check`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+  are clean. Ungated `cargo test`: **104 passed, 0 failed** (lib 54, application 7, conformance 18,
+  integration_pg 4 early-return, integration_qdrant 7, qualification 5, rest_contract 9). Gated run:
+  `rest_contract` **9/9 passed** including the PG-backed drift test; `integration_pg` **3/4** with
+  the same pre-existing `reconcile_classifies_backend_points_against_postgres` failure recorded in
+  §15.2, untouched here.
+- No schema, domain-service, Python, Dashboard, container, configuration, dependency-manifest, or
+  runtime behaviour change. No owner-decision status changed; P4c–P4f remain unauthorized.
 
 ---
 

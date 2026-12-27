@@ -28,6 +28,13 @@ pub mod handlers;
 /// This is the only place REST routes are registered. `main.rs` binds and
 /// serves the returned router without naming any route; integration tests
 /// serve this same router so the tested route table is the production one.
+///
+/// Keep the checked-in OpenAPI 3.1 document at
+/// `openapi/code-memory-rest.openapi.json` in sync with this route table and
+/// with the wire shapes in [`dto`] and [`errors`]. `tests/rest_contract.rs`
+/// validates both directions (spec vs. canonical routes and live responses vs.
+/// documented schemas); a change here without the matching spec change fails
+/// that suite.
 pub fn router(service: ApplicationService) -> Router {
     Router::new()
         .route("/health/live", get(handlers::health_live))
