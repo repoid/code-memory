@@ -19,5 +19,8 @@ pub mod service;
 pub use commands::{CreateProject, IndexRepository, RegisterRepository};
 pub use errors::{AppError, Category};
 pub use queries::SearchCode;
-pub use results::{DependencyCheck, ReadinessReport};
+pub use results::{
+    DependencyCheck, IndexFailureResult, IndexRunResult, ProjectResult, ReadinessReport,
+    RepositoryResult, SearchResult, SearchResultHit,
+};
 pub use service::ApplicationService;

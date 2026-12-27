@@ -121,13 +121,13 @@ Two entries deserve attention because their status is easy to misread:
 
 **Redis is check-only.** The Rust Core opens a TCP connection to `REDIS_URL` at startup, reports
 reachability, and closes. It **does not send a Redis RESP `PING`** and does not parse a reply —
-`check_redis()` (`services/code-memory-rs/src/main.rs:142-153`) performs a `TcpStream::connect` and
+`check_redis()` (`services/code-memory-rs/src/main.rs:124-137`) performs a `TcpStream::connect` and
 drops the stream, so the probe is a **TCP reachability check**, not a protocol-level ping. A failed
 probe is logged as a warning and does not fail startup, mirroring `database/redis.py` and
 `application.py`. Redis remains cache/coordination only and is not part of the retrieval or
 indexing correctness path.
 
-The module header comment in `main.rs` (lines 9-10) describes Redis as "constructed, pinged, and
+The module header comment in `main.rs` (lines 14-15) describes Redis as "constructed, pinged, and
 closed"; that wording is inaccurate and should be corrected when source next changes. Runtime
 behaviour is unaffected. See
 [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §11.1.
@@ -204,18 +204,27 @@ relative to the Stage C source described above.
 
 - **New modules.** `src/application/` (`commands.rs`, `queries.rs`, `results.rs`, `errors.rs`,
   `service.rs`) and `src/transport/rest/` (`mod.rs`, `dto.rs`, `errors.rs`, `handlers.rs`).
+- **Result contracts.** `ApplicationService` maps every domain result into a transport-independent
+  contract in `src/application/results.rs` (`ProjectResult`, `RepositoryResult`, `IndexRunResult`,
+  `SearchResult`, plus nested `IndexFailureResult`/`SearchResultHit`), serialized byte-identically
+  to the pre-extraction wire shape; no transport sees a PostgreSQL row or domain result type.
+- **Router ownership.** `transport::rest::router(service)` in `src/transport/rest/mod.rs` is the
+  only place REST routes are registered. `main.rs` composes dependencies, binds, serves, and shuts
+  down gracefully without naming a route; integration tests serve the same `router()` output.
 - **`src/api.rs` deleted.** Its handler logic is split: orchestration (indexing options, sync
   service construction, search-limit default) moved into `ApplicationService`; wire concerns stayed
-  in thin REST handlers. `AppState` became `ApplicationService` behind an `Arc`.
+  in thin REST handlers. `AppState` became `ApplicationService`, wrapped in an `Arc` by `router()`.
 - **All ten HTTP endpoints** now route through `ApplicationService`; handlers parse, delegate, and
   render, and construct no domain services themselves. The §3 endpoint mapping is unchanged.
 - **Error boundary.** `AppError`/`Category` moved to `application/errors.rs` (no Axum import);
   `Category::http_status` and `IntoResponse for AppError` moved to `transport/rest/errors.rs`.
   `src/apperror.rs` remains as a re-export shim, so the §4 mapping table above remains exact.
 - **Verification.** `cargo fmt --check`, `cargo check --all-targets`, and
-  `cargo clippy --all-targets -- -D warnings` are clean; 90 tests pass ungated (lib 50,
-  application 6, conformance 18, integration_qdrant 7, qualification 5); the gated `application`
-  suite passes 6/6. One gated `integration_pg` test
+  `cargo clippy --all-targets -- -D warnings` are clean; 95 tests pass ungated (lib 54,
+  application 7, conformance 18, integration_pg 4, integration_qdrant 7, qualification 5). With a
+  test database available, the gated `application` suite passes 7/7 (including the production
+  round-trip and route-exposure tests) and `integration_pg` passes all but the pre-existing failure
+  below. One gated `integration_pg` test
   (`reconcile_classifies_backend_points_against_postgres`) fails on a pre-existing `MockBackend`
   setup defect (no `ensure_collection` call) that predates P4a; it is recorded for follow-up, not
   fixed here, because P4a is behaviour-preserving.

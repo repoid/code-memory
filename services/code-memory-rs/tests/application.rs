@@ -16,8 +16,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Router;
-use axum::routing::{get, post};
 use common::{MockBackend, StubEmbeddings};
 use uuid::Uuid;
 
@@ -27,7 +25,7 @@ use code_memory_rs::application::queries::SearchCode;
 use code_memory_rs::application::service::ApplicationService;
 use code_memory_rs::config::Settings;
 use code_memory_rs::errors::VectorStoreError;
-use code_memory_rs::transport::rest::handlers;
+use code_memory_rs::transport::rest;
 
 fn database_url() -> Option<String> {
     std::env::var("CODE_MEMORY_TEST_DATABASE_URL")
@@ -81,30 +79,10 @@ async fn pg_service(url: &str) -> ApplicationService {
     )
 }
 
-/// Serve the full REST route set on an ephemeral port and return its base URL.
+/// Serve the production REST router on an ephemeral port and return its base
+/// URL. The route table under test is exactly the one `main.rs` serves.
 async fn spawn_router(service: ApplicationService) -> String {
-    let app = Router::new()
-        .route("/health/live", get(handlers::health_live))
-        .route("/health/ready", get(handlers::health_ready))
-        .route(
-            "/projects",
-            post(handlers::project_create).get(handlers::project_list),
-        )
-        .route("/projects/{project_id}", get(handlers::project_get))
-        .route(
-            "/projects/{project_id}/repositories",
-            post(handlers::repository_register).get(handlers::repository_list),
-        )
-        .route(
-            "/projects/{project_id}/repositories/{repository_id}",
-            get(handlers::repository_get),
-        )
-        .route(
-            "/projects/{project_id}/repositories/{repository_id}/index",
-            post(handlers::repository_index),
-        )
-        .route("/projects/{project_id}/search", post(handlers::code_search))
-        .with_state(Arc::new(service));
+    let app = rest::router(service);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -303,6 +281,78 @@ async fn rest_transport_preserves_the_wire_contract() {
 // ---------------------------------------------------------------------------
 // Gated: use-case orchestration and the REST success path.
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn production_router_exposes_every_route() {
+    let base = spawn_router(lazy_service()).await;
+    let client = reqwest::Client::new();
+    let project_id = Uuid::now_v7();
+    let repository_id = Uuid::now_v7();
+
+    // Every production route, method, and path. A registered route never 404s;
+    // with an unreachable database these calls fail closed with an error body
+    // rather than a routing miss, so 404 is the only wrong answer here.
+    let probes: [(&str, String, Option<serde_json::Value>); 10] = [
+        ("GET", format!("{base}/health/live"), None),
+        ("GET", format!("{base}/health/ready"), None),
+        ("GET", format!("{base}/projects"), None),
+        (
+            "POST",
+            format!("{base}/projects"),
+            Some(serde_json::json!({
+                "slug": "route-probe",
+                "display_name": "Route Probe",
+                "description": null
+            })),
+        ),
+        ("GET", format!("{base}/projects/{project_id}"), None),
+        (
+            "GET",
+            format!("{base}/projects/{project_id}/repositories"),
+            None,
+        ),
+        (
+            "POST",
+            format!("{base}/projects/{project_id}/repositories"),
+            Some(serde_json::json!({
+                "remote_url": "https://github.com/example/route-probe.git"
+            })),
+        ),
+        (
+            "GET",
+            format!("{base}/projects/{project_id}/repositories/{repository_id}"),
+            None,
+        ),
+        (
+            "POST",
+            format!("{base}/projects/{project_id}/repositories/{repository_id}/index"),
+            None,
+        ),
+        (
+            "POST",
+            format!("{base}/projects/{project_id}/search"),
+            Some(serde_json::json!({"query": "probe"})),
+        ),
+    ];
+    for (method, url, body) in probes {
+        let request = match body {
+            Some(body) => client
+                .request(method.parse().expect("method"), &url)
+                .json(&body),
+            None => client.request(method.parse().expect("method"), &url),
+        };
+        let response = request.send().await.unwrap();
+        assert_ne!(
+            response.status(),
+            404,
+            "{method} {url} must be a registered route"
+        );
+    }
+
+    // An unregistered path still 404s, so the assertions above are meaningful.
+    let missing = client.get(format!("{base}/nope")).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+}
 
 #[tokio::test]
 async fn project_and_repository_use_cases_round_trip() {

@@ -250,7 +250,9 @@ runs alongside it (multi-Core orchestration, §5.10).
 **Interface (PD-26, approved).** The Rust Core exposes **two first-class interfaces** over one
 application contract:
 
-- **REST/JSON over Axum** — implemented. Handlers in `src/transport/rest/handlers.rs`, 8 route
+- **REST/JSON over Axum** — implemented. Route registration lives in
+  `transport::rest::router` (`src/transport/rest/mod.rs`); handlers in
+  `src/transport/rest/handlers.rs`; 8 route
   registrations covering 10
   method endpoints, `/health/live` and
   `/health/ready`. JSON payloads, structured error responses, HTTP status mapping documented in
@@ -262,8 +264,9 @@ application contract:
 Both interfaces invoke the **same application layer** (PD-27), which sits above the domain services in
 `src/registry.rs`, `src/runs.rs`, `src/chunks.rs`, `src/sync.rs`, `src/indexing.rs`, `src/search.rs`,
 and `src/reconcile.rs`. The shared application layer now exists (P4a): `src/application/service.rs`
-owns the use cases and the REST handlers are thin adapters over it. The gRPC adapter (P4c) will
-invoke the same `ApplicationService` once implemented.
+owns the use cases, maps domain results into transport-independent result contracts in
+`src/application/results.rs`, and the REST handlers are thin adapters over it. The gRPC adapter (P4c)
+will invoke the same `ApplicationService` and the same result contracts once implemented.
 
 The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP clients. Parity is
 behavioural (PD-14), enforced through shared conformance fixtures, not transport-level equivalence.
@@ -846,9 +849,12 @@ architecture may proceed without Stage 0. P2 (semantic chunking) is independent 
 re-embedding. P4b and P4c are independent of each other once P4a lands and may proceed in parallel.
 
 **Phase status.** P4 is **partially implemented**: the Rust Core exists with domain services and a
-REST/JSON surface (Stage C), and **P4a (shared application layer extraction) is implemented** —
-handlers are thin REST adapters over a transport-independent `ApplicationService` (PD-27; see
-`rust-core-stage-c-notes.md` §9 and the architecture doc §4.4). P4b–P4f are **not started**. P1 is
+REST/JSON surface (Stage C), and **P4a (shared application layer extraction) is implemented and
+completed** — handlers are thin REST adapters over a transport-independent `ApplicationService`
+(PD-27); every use case returns an application result contract from `src/application/results.rs`,
+and the production route table is owned by `transport::rest::router` (also the router integration
+tests serve; see `rust-core-stage-c-notes.md` §9 and the architecture doc §4.4). P4b–P4f are **not
+started**. P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate

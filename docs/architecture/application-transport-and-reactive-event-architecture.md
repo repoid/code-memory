@@ -263,13 +263,15 @@ application/
   mod.rs       # module registration
   commands.rs  # CreateProject, RegisterRepository, IndexRepository
   queries.rs   # SearchCode
-  results.rs   # ReadinessReport, DependencyCheck
+  results.rs   # ReadinessReport, DependencyCheck, and the use-case result
+               # contracts: ProjectResult, RepositoryResult, IndexRunResult,
+               # SearchResult (+ nested IndexFailureResult, SearchResultHit)
   errors.rs    # AppError + Category taxonomy — no axum import
   service.rs   # ApplicationService: the single composition boundary
 transport/
   mod.rs
   rest/
-    mod.rs      # router construction
+    mod.rs      # router(service): the production route table
     dto.rs      # wire DTOs
     errors.rs   # Category::http_status + IntoResponse for AppError
     handlers.rs # thin handlers: parse, delegate, render
@@ -278,7 +280,7 @@ transport/
 Deliberate deviations from the §4.1 target shape:
 
 - **Flat modules instead of subdirectories.** `commands.rs`, `queries.rs`, `results.rs`, and
-  `errors.rs` are single files; the current surface (3 commands, 1 query, 2 result types) does not
+  `errors.rs` are single files; the current surface (3 commands, 1 query, 7 result types) does not
   justify directory nesting. Split further when a later stage adds types.
 - **No `events/` yet.** Application event definitions arrive with P4e (PD-28); empty placeholders
   would be noise.
@@ -313,8 +315,22 @@ import**. `Category::http_status` and `impl IntoResponse for AppError` live in
 imports and tests keep working. The status mapping and error body shape are unchanged — the Stage C
 notes §4 table remains exact.
 
-`src/api.rs` is deleted. `AppState` is replaced by `ApplicationService`, kept behind an `Arc` as the
-Axum state. Wire output is identical for every endpoint; the verification record is §15.2.
+Result-contract ownership: `ApplicationService` maps every domain result into an application result
+contract in `application/results.rs` (`ProjectResult`, `RepositoryResult`, `IndexRunResult`,
+`SearchResult`) via `From` implementations, so no transport ever sees a PostgreSQL row type or a
+domain service result type. The contracts carry only `std`, `serde`, `chrono`, and `uuid` data — no
+Axum or Protobuf dependency — and serialize byte-identically to the pre-extraction wire shape
+(field names, order, optionality, and encoding), which the result-mapping unit tests assert
+directly against the domain types' serialization.
+
+Router ownership: `transport::rest::router(service)` in `transport/rest/mod.rs` is the **only**
+place REST routes are registered. `main.rs` composes the `ApplicationService`, binds the listener,
+and serves the returned router — it names no individual route. Integration tests serve the same
+`router()` output (`tests/application.rs`), so the route table under test is the production one.
+
+`src/api.rs` is deleted. `AppState` is replaced by `ApplicationService`; `router()` wraps it in an
+`Arc` as the Axum state. Wire output is identical for every endpoint; the verification record is
+§15.2.
 
 ---
 
@@ -926,14 +942,14 @@ planned.
 
 ### 11.1 Redis correction
 
-`check_redis()` in `services/code-memory-rs/src/main.rs` (lines 142–153) establishes a **TCP
+`check_redis()` in `services/code-memory-rs/src/main.rs` (lines 124–137) establishes a **TCP
 connection** to the Redis address and immediately drops the stream. It does **not** send a Redis RESP
 `PING`, and it does not parse a reply.
 
 Documentation that describes it as a Redis protocol **ping** is incorrect. The accurate description is:
 **a TCP reachability probe that closes the connection, non-fatal on failure.**
 
-The module header comment in `main.rs` (lines 9–10) says Redis "is constructed, pinged, and closed".
+The module header comment in `main.rs` (lines 14–15) says Redis "is constructed, pinged, and closed".
 That comment is inaccurate in the same way and should be corrected when source next changes. **Runtime
 behaviour is not changed by this task.**
 
@@ -1184,7 +1200,7 @@ At authoring time, verified against `cbd9dc0e68beddf012fbf4fe144e4ff4549ea5f1`:
 
 - `HEAD == origin/main`; clean working tree; no untracked files; no divergence.
 - `1602a42` (Stage C implementation) and `cbd9dc0` (Stage C documentation) present in history.
-- `check_redis()` confirmed as a TCP probe, not a RESP `PING` (`main.rs:142-153`).
+- `check_redis()` confirmed as a TCP probe, not a RESP `PING` (`main.rs:124-137`).
 - `repository_index` confirmed synchronous (`api.rs:243-269`).
 - `Cargo.toml` confirmed to contain no tonic, prost, futures, tokio-stream, Dioxus, Leptos, or
   OpenAPI dependency; Axum configured with `http1` only.
@@ -1236,6 +1252,26 @@ Verified against the P4a working tree on top of `e0cd4e0`:
 - No schema, migration, Python, Dashboard, container, configuration, dependency-manifest, or runtime
   behaviour change. No owner-decision status changed: PD-27's architecture approval is unchanged and
   P4b–P4f remain unauthorized.
+
+### 15.3 P4a completion record (result contracts and router ownership)
+
+Verified on top of `af672b0`:
+
+- **Result contracts.** `ApplicationService` now returns application result contracts
+  (`ProjectResult`, `RepositoryResult`, `IndexRunResult`, `SearchResult` in
+  `application/results.rs`) mapped from domain results via `From`; REST handlers serialize the
+  contracts, never PostgreSQL row or domain service result types. New unit tests assert each
+  contract's JSON is equal to the domain type's serialization.
+- **Router ownership.** `transport::rest::router(service)` is the sole route-registration site;
+  `main.rs` serves it without naming routes, and `tests/application.rs` serves the same router
+  (a new ungated test asserts every production route is registered).
+- `cargo fmt --check`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+  are clean. Ungated `cargo test`: **95 passed, 0 failed** (lib 54, application 7, conformance 18,
+  integration_pg 4, integration_qdrant 7, qualification 5). Gated run: `application` **7/7
+  passed**; `integration_pg` **3/4 passed** with the same pre-existing
+  `reconcile_classifies_backend_points_against_postgres` failure recorded in §15.2, untouched here.
+- No schema, domain-service, Python, dependency, or owner-decision change; P4b–P4f remain
+  unauthorized.
 
 ---
 
