@@ -779,8 +779,9 @@ behaviour (§7.1 of
 - **REST/JSON (Axum)** — implemented. Resource-oriented paths under a versioned prefix, cursor
   pagination, structured error responses with stable application codes, and HTTP status mapping
   documented in that document §7.3.
-- **gRPC/Protobuf (Tonic)** — approved, not implemented. Unary and streaming methods with the same
-  application commands, queries, events, and results; gRPC status mapping in §7.4 of that document.
+- **gRPC/Protobuf (Tonic)** — approved, not implemented. Unary methods (P4c) and streaming methods
+  (P4f, dependent on P4e) with the same application commands, queries, events, and results; gRPC
+  status mapping in §7.4 of that document.
 
 Both transports bind to the **shared application layer** (PD-27): identical validation,
 authorization, cancellation, and error semantics; transport-specific DTOs mapping to shared commands,
@@ -831,10 +832,10 @@ owner decisions listed.
 | **P4** | Rust Core (perf path) | — | PD-1, PD-2, **PD-26**, **PD-27** | Rust worker executes embed/upsert fan-out; shared application layer above domain services; REST/JSON and gRPC/Protobuf both serve the same capabilities; Python Core unchanged in behavior. **Not gated by P3** — only active-snapshot selection and Stage 0 reconciliation/activation require Stage 0 |
 | **P4a** | Shared application layer extraction | — | **PD-27** | Handlers are thin adapters; domain services accept application types only; behaviour-preserving refactor. Not gated by P3 |
 | **P4b** | REST/JSON/OpenAPI contract hardening | P4a | **PD-26** | OpenAPI published; versioning, pagination, idempotency, and error mapping specified and tested. Not gated by P3 |
-| **P4c** | gRPC/Protobuf surface | P4a | **PD-26** | Tonic server with versioned `.proto` definitions; unary and streaming RPC; HTTP/2. Not gated by P3 |
+| **P4c** | Unary gRPC runtime (gRPC/Protobuf surface) | P4a | **PD-26** | Tonic server (and client where applicable to the approved Core API) over HTTP/2 serving the versioned `code_memory.v1` Protobuf contract; unary RPCs only, mapped to the shared `ApplicationService` with the same application semantics and stable error codes as REST. **No streaming RPC** — streaming, replay, and reconnection are P4f scope. Not gated by P3 |
 | **P4d** | Cross-transport conformance | P4b, P4c | **PD-26**, **PD-27** | Same fixtures pass through both adapters; equivalent application semantics asserted. Not gated by P3 |
 | **P4e** | Durable async jobs and event persistence | P4a | **PD-28** | Job/lease/cancellation/sequence/event schema under ADR-006; subscription disconnect does not cancel the job. **Requires its own migration authorization under ADR-006 — distinct from the Stage 0 migration.** Not gated by P3 |
-| **P4f** | SSE and gRPC streaming with replay | P4e | **PD-28** | Per-job monotonic sequence; `Last-Event-ID` and gRPC resume; at-least-once with `(job_id, sequence)` deduplication; bounded channels. Not gated by P3 |
+| **P4f** | SSE and gRPC streaming with replay | P4e | **PD-28** | SSE and gRPC streaming with durable event replay and reconnection: per-job monotonic sequence; `Last-Event-ID` and gRPC resume; at-least-once with `(job_id, sequence)` deduplication; bounded channels with backpressure and cancellation boundaries. Depends on the separately authorized P4e durable job/event foundation. Not gated by P3 |
 | **P5** | Incremental Stage 1 + reconciler §7.6 | **P3**, P4 | PD-6 | Active-snapshot pointer; §7.6 three-condition rule; skeleton superseded. **Gated by P3**: active-snapshot selection and Stage 0 reconciliation/activation require the Stage 0 migration |
 | **P6** | Multiple providers | P2, P4 | PD-7, PD-8 | Voyage AI embedding provider; vector backend per MBR approval |
 | **P7** | Multi-Core orchestration | P4, P5 | PD-2 | Coordinator dispatches jobs; MCP surface unchanged |
@@ -876,7 +877,15 @@ number, cardinality, type, reserved-number/name reuse) and a deterministic gRPC 
 that splits `Conflict` by stable error code into `ALREADY_EXISTS` (uniqueness) vs
 `FAILED_PRECONDITION` (state), with the table pinned in both directions against the `.proto` header
 and `src/application/errors.rs` (architecture doc §7.4, §15.6) — while the P4c runtime acceptance
-above stays unmet. P4d–P4f are **not started**. P1 is
+above stays unmet. **Phase boundary (corrected):** P4c is the **unary** gRPC runtime — Tonic
+server/client over HTTP/2 against the versioned `code_memory.v1` contract, unary RPCs mapped to the
+shared `ApplicationService` with the same application semantics and stable error codes as REST; it
+does **not** include streaming. Streaming RPC, SSE, durable event replay, and reconnection are
+**P4f** scope and depend on the separately authorized P4e durable job/event foundation; no streaming
+implementation has moved into P4c. The standard gRPC Health Checking Protocol is
+**deferred/unassigned**: it is distinct from the application-level `GetReadiness` RPC (part of the
+P4c unary surface, mapping REST `GET /health/ready`), requires googleapis imports outside
+`code_memory.v1`, and no phase has been authorized to implement it. P4d–P4f are **not started**. P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate

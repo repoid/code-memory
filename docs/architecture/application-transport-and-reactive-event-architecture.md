@@ -559,7 +559,7 @@ Neither transport specification is authoritative for business semantics:
 `errors.proto`): package `code_memory.v1`, unary-only, no googleapis or well-known-type imports,
 field numbering reserved against reuse, and traceable to the canonical contracts in
 `src/application/` (§7.1.1 rule 10). **These are specifications only**: no Tonic server or client
-exists, and the P4c runtime acceptance (Tonic, HTTP/2, streaming) remains unimplemented (§15.5).
+exists, and the P4c runtime acceptance (Tonic, HTTP/2, unary RPC) remains unimplemented (§15.5).
 
 Both transports map to the **same** application commands, queries, events, and results. There are **not**
 two independently maintained business contracts.
@@ -1113,6 +1113,13 @@ that distinguish "slow" from "stuck".
 `/health/live` reports process liveness; `/health/ready` reports dependency readiness. Keep them
 distinct and do not collapse them. Health payloads must stay credential-free (§9.5).
 
+The standard **gRPC Health Checking Protocol** is a separate concern and must not be confused with
+the application-level `GetReadiness` RPC: `GetReadiness` is part of the `code_memory.v1` unary
+surface (P4c scope) and projects `ApplicationService::readiness`, the same report REST
+`GET /health/ready` serves. The gRPC health service instead requires googleapis imports outside
+`code_memory.v1`. Its implementation phase is **not decided — deferred/unassigned**; no phase has
+been authorized to implement it, and `GetReadiness` is not a substitute for it.
+
 ### 12.10 Secret management and rotation (recommended)
 
 Keep credentials out of logs, events, examples, and health output. Define a rotation procedure that
@@ -1384,8 +1391,9 @@ Verified on top of `aa67155`:
   never-reused with reservation rules.
 - **Deliberate scope limits.** Unary-only (streaming is P4f, dependent on P4e's durable job model);
   no health-check service (the standard gRPC Health Checking Protocol requires googleapis imports
-  and lands with the runtime); no googleapis or well-known-type imports anywhere in the package; no
-  auth/idempotency/pagination fields (those are §5.2–§5.4/§9 stage scope).
+  outside this package, is distinct from the application-level `GetReadiness` RPC, and its
+  implementation phase is deferred/unassigned); no googleapis or well-known-type imports anywhere in
+  the package; no auth/idempotency/pagination fields (those are §5.2–§5.4/§9 stage scope).
 - **Validation.** `tests/proto_contract.rs` (7 tests) compiles all three files with the system
   `protoc` into a descriptor set (skipped gracefully when `protoc` is absent) and pins the package,
   syntax, import isolation, field-number uniqueness, the canonical unary RPC set with exact
@@ -1395,7 +1403,7 @@ Verified on top of `aa67155`:
   are clean. Ungated `cargo test`: **111 passed, 0 failed** (adds proto_contract 7 to the P4b count
   of 104).
 - **Acceptance not met, stated explicitly.** The platform-evolution plan's P4c acceptance (Tonic
-  server, HTTP/2, streaming RPC) is **not** implemented; this stage delivers the versioned wire
+  server, HTTP/2, unary RPC) is **not** implemented; this stage delivers the versioned wire
   contract specification and its validation only. A gRPC runtime requires its own implementation
   authorization.
 - No Cargo dependency added; no Rust source, schema, migration, Python, Dashboard, container, or
