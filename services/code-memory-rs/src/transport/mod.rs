@@ -6,4 +6,5 @@
 //! layer, never here, so adding a transport never touches domain behavior.
 
 pub mod grpc;
+pub mod lifecycle;
 pub mod rest;

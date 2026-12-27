@@ -4,8 +4,9 @@
 //! qualified, the three collections are ensured, PostgreSQL is connected and its
 //! schema gate evaluated, and the process serves the application surface over
 //! both transports — the REST transport (HTTP/1.1) and the gRPC transport
-//! (HTTP/2) — until a termination signal arrives. The backend is closed exactly
-//! once, by the service that owns it.
+//! (HTTP/2) — until a termination signal arrives or either transport exits
+//! unexpectedly, which gracefully shuts the other down. The backend is closed
+//! exactly once, by the service that owns it, including on the failure path.
 //!
 //! Route and RPC registration belong to the transports
 //! ([`code_memory_rs::transport::rest::router`] and
@@ -27,7 +28,7 @@ use code_memory_rs::embedding::OpenAiEmbeddingProvider;
 use code_memory_rs::errors::VectorStoreError;
 use code_memory_rs::factory::{create_backend, validate_qualification};
 use code_memory_rs::pg::PgStore;
-use code_memory_rs::transport::{grpc, rest};
+use code_memory_rs::transport::{grpc, lifecycle, rest};
 
 #[tokio::main]
 async fn main() {
@@ -130,32 +131,54 @@ async fn run() -> Result<(), VectorStoreError> {
     );
 
     // One shutdown signal drives both servers so neither is dropped mid-flight
-    // while the other is still draining.
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
-    let mut grpc_shutdown = shutdown_rx.resubscribe();
-    let signal = tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(());
-    });
+    // while the other is still draining; an unexpected exit or serving error
+    // from either transport triggers the same shutdown for the other.
+    let lifecycle = Arc::new(lifecycle::TransportLifecycle::new());
+    let mut rest_shutdown = lifecycle.subscribe();
+    let mut grpc_shutdown = lifecycle.subscribe();
+    let signal = {
+        let lifecycle = lifecycle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            lifecycle.trigger();
+        })
+    };
 
-    let rest_serve = axum::serve(rest_listener, app).with_graceful_shutdown(async move {
-        let _ = shutdown_rx.recv().await;
-    });
-    let grpc_serve = grpc_router.serve_with_incoming_shutdown(grpc_incoming, async move {
-        let _ = grpc_shutdown.recv().await;
-    });
+    let rest_serve = async {
+        axum::serve(rest_listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rest_shutdown.recv().await;
+            })
+            .await
+    };
+    let grpc_serve = async {
+        grpc_router
+            .serve_with_incoming_shutdown(grpc_incoming, async move {
+                let _ = grpc_shutdown.recv().await;
+            })
+            .await
+    };
 
-    let (rest_result, grpc_result) = tokio::join!(rest_serve, grpc_serve);
-
-    rest_result.map_err(|error| {
-        VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve")
-    })?;
-    grpc_result.map_err(|error| {
-        VectorStoreError::backend_unavailable(format!("gRPC serve failed: {}", error), "serve")
-    })?;
+    // Both completion paths are awaited; an unexpected exit from either
+    // transport has already triggered the other's shutdown.
+    let (rest_result, grpc_result) = lifecycle.join(rest_serve, grpc_serve).await;
+    // The signal task has fired or is no longer needed; never leak it.
     signal.abort();
+    if let (Err(rest_error), Err(grpc_error)) = (&rest_result, &grpc_result) {
+        warn!(%rest_error, %grpc_error, "Both transports failed");
+    }
 
-    created.backend.close().await?;
+    // Backend cleanup runs exactly once, including when a server failed; the
+    // first serving error stays observable.
+    let serving = (
+        rest_result.map_err(|error| {
+            VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve")
+        }),
+        grpc_result.map_err(|error| {
+            VectorStoreError::backend_unavailable(format!("gRPC serve failed: {}", error), "serve")
+        }),
+    );
+    lifecycle::finish(serving, created.backend.close()).await?;
     info!("Rust Core stopped");
     Ok(())
 }

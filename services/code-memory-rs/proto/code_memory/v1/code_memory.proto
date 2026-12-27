@@ -21,11 +21,12 @@
 // - Unary RPCs only. Streaming and replay (indexing progress, events) are
 //   P4f scope and depend on the durable job/event model (P4e); no streaming
 //   RPC is defined here so none can be mistaken for existing behaviour.
-// - No health-check service: liveness/readiness over gRPC will use the
-//   standard gRPC Health Checking Protocol at runtime-implementation time,
-//   which imports google.rpc / grpc.health protos outside this package.
-//   GetReadiness below is the application-level readiness projection (REST
-//   GET /health/ready), not a substitute for the health protocol.
+// - No health-check service: liveness/readiness over gRPC does NOT use the
+//   standard gRPC Health Checking Protocol, which remains deferred and
+//   unassigned — implementing it requires its own authorization and imports
+//   google.rpc / grpc.health protos outside this package; the unary runtime
+//   landing does not schedule it. GetReadiness below is the application-level
+//   readiness RPC (REST GET /health/ready), not the standard health protocol.
 // - No googleapis or well-known-type imports anywhere in this package.
 // - No authentication, idempotency, deadline, or pagination fields: those
 //   are §5.2–§5.4 / §9 rules that land with their own stages, not with the
