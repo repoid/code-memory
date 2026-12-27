@@ -1,0 +1,61 @@
+// Structured application error projection for the code_memory.v1 gRPC
+// contract (architecture doc §7.4).
+//
+// Canonical source: src/application/errors.rs (Category and the stable
+// error-code vocabulary). The category enum below mirrors Category exactly;
+// error_code is the same stable string the REST transport renders in
+// {"status","error_code","message"}. The full code vocabulary lives in
+// src/application/errors.rs and is not restated here; codes are stable
+// identifiers, never localized text (§7.2 rule 8).
+//
+// gRPC status projection of Category (§7.4):
+//
+//   NOT_FOUND    -> NOT_FOUND
+//   CONFLICT     -> ALREADY_EXISTS or FAILED_PRECONDITION
+//   INVALID_INPUT -> INVALID_ARGUMENT
+//   UNAVAILABLE  -> UNAVAILABLE
+//   INTERNAL     -> INTERNAL
+//
+// The application error code travels in the Protobuf error detail so both
+// transports report the same stable code. The concrete carrier mechanism
+// (a custom Status detail, which requires the protoc-shipped
+// google.protobuf.Any well-known type at runtime-implementation time) is
+// deliberately not imported here: this package stays free of googleapis and
+// well-known-type imports (P4c scope). ErrorDetail is therefore the declared
+// error payload shape; a future Tonic runtime binds it to gRPC status
+// details.
+//
+// Field-numbering rules: numbers start at 1 per message, are never reused,
+// and removed fields are reserved (architecture doc §7.2 rule 2).
+
+syntax = "proto3";
+
+package code_memory.v1;
+
+// Failure category, a projection of application::errors::Category.
+enum ErrorCategory {
+  // Unset; the wire contract never sends this value.
+  ERROR_CATEGORY_UNSPECIFIED = 0;
+  // The referenced entity does not exist in the caller's scope.
+  ERROR_CATEGORY_NOT_FOUND = 1;
+  // A uniqueness or state conflict rejected the operation.
+  ERROR_CATEGORY_CONFLICT = 2;
+  // The submitted input violated a field-level limit or format.
+  ERROR_CATEGORY_INVALID_INPUT = 3;
+  // A dependency is unavailable or the schema gate failed closed.
+  ERROR_CATEGORY_UNAVAILABLE = 4;
+  // An unexpected internal failure.
+  ERROR_CATEGORY_INTERNAL = 5;
+}
+
+// Structured, secret-free error detail. Mirrors the REST error body minus the
+// transport-only "status" discriminator, which gRPC status carries.
+message ErrorDetail {
+  // Stable machine-readable application error code, identical to the REST
+  // "error_code" value (e.g. "project_not_found_error").
+  string error_code = 1;
+  // Category-safe message; never carries credentials or driver text.
+  string message = 2;
+  // Failure category driving the gRPC status projection above.
+  ErrorCategory category = 3;
+}

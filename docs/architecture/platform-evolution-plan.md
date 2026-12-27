@@ -862,7 +862,12 @@ framework-rejection bodies, and a PG-gated success-schema drift test). Error map
 specified and tested; versioning, pagination, and idempotency remain **specified-but-unimplemented**
 future-evolution rules (architecture doc §5.2–§5.4) — the current surface has no URL version prefix,
 cursor pagination, or idempotency keys, and P4b deliberately preserved the existing behaviour rather
-than adding them. P4c–P4f are **not started**. P1 is
+than adding them — and **P4c (gRPC/Protobuf surface) is specified but its runtime acceptance is NOT
+met**: the versioned wire contract exists at `services/code-memory-rs/proto/code_memory/v1/`
+(package `code_memory.v1`, 9 unary RPCs mirroring `ApplicationService`, structured error detail per
+§7.4, validated by `tests/proto_contract.rs` with the system `protoc`), but there is no Tonic
+server, no HTTP/2 gRPC endpoint, and no streaming RPC; the P4c acceptance criteria above remain
+unimplemented and require their own implementation authorization. P4d–P4f are **not started**. P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate

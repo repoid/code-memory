@@ -1,0 +1,235 @@
+// Message definitions for the code_memory.v1 gRPC contract (architecture doc
+// §7.1, §7.1.1 rules 2, 5, 7).
+//
+// These messages are transport projections of the canonical application
+// result contracts in src/application/results.rs and the write intents in
+// src/application/commands.rs and src/application/queries.rs. They are not
+// independently authoritative for application behaviour, and they must not
+// become the canonical model.
+//
+// Wire-shape rules (matching the REST contract deliberately, §7.1.1 rule 7):
+//
+// - UUIDs are canonical lowercase UUID strings, identical to REST.
+// - Timestamps are RFC 3339 UTC strings, identical to REST serialization.
+// - Counts and sizes are uint64 (application usize/u128 counters are
+//   non-negative); line numbers are int32, matching the REST projection.
+// - Fields that are Option in the application contract are declared
+//   `optional` (explicit proto3 presence) so absence stays distinguishable
+//   from an empty value, mirroring REST null vs. value.
+// - Optional failure attributes on IndexFailure are omitted when absent on
+//   the REST wire; on the gRPC wire an unset `optional` string is the
+//   corresponding absence.
+//
+// Field-numbering rules: numbers start at 1 per message, are never reused,
+// and removed fields are reserved (architecture doc §7.2 rule 2). Additive
+// optional fields are non-breaking; re-types and removals are breaking.
+
+syntax = "proto3";
+
+package code_memory.v1;
+
+// One registry project. Projection of ProjectResult.
+message Project {
+  // Canonical UUID string.
+  string id = 1;
+  // Unique slug.
+  string slug = 2;
+  string display_name = 3;
+  optional string description = 4;
+  // RFC 3339 UTC.
+  string created_at = 5;
+  // RFC 3339 UTC.
+  string updated_at = 6;
+}
+
+// One registry repository. Projection of RepositoryResult.
+message Repository {
+  // Canonical UUID string.
+  string id = 1;
+  // Canonical UUID string of the owning project.
+  string project_id = 2;
+  // Canonical identity key used for uniqueness.
+  string canonical_key = 3;
+  optional string remote_url = 4;
+  string name = 5;
+  optional string description = 6;
+  optional string local_path = 7;
+  // RFC 3339 UTC.
+  string created_at = 8;
+  // RFC 3339 UTC.
+  string updated_at = 9;
+}
+
+// One accounted indexing failure or skip. Projection of IndexFailureResult.
+message IndexFailure {
+  // Failure scope (e.g. "file", "batch").
+  string scope = 1;
+  // Stable reason identifier.
+  string reason = 2;
+  optional string path = 3;
+  optional string record_id = 4;
+  optional string stage = 5;
+}
+
+// One indexing run outcome. Projection of IndexRunResult.
+message IndexRun {
+  // Canonical UUID string.
+  string project_id = 1;
+  // Canonical UUID string.
+  string repository_id = 2;
+  string repository_name = 3;
+  string branch = 4;
+  string commit_sha = 5;
+  // Canonical UUID string of the run.
+  string run_id = 6;
+  // Derived run status string (e.g. "completed").
+  string run_status = 7;
+  uint64 files_discovered = 8;
+  uint64 files_indexed = 9;
+  uint64 files_skipped = 10;
+  uint64 chunks_persisted = 11;
+  uint64 vectors_synced = 12;
+  bool truncated = 13;
+  // Skip counts keyed by stable reason.
+  map<string, uint64> skipped_reasons = 14;
+  repeated IndexFailure failures = 15;
+  uint64 failures_total = 16;
+  // Wall-clock elapsed milliseconds.
+  uint64 elapsed_ms = 17;
+}
+
+// One search hit, resolved through PostgreSQL. Projection of SearchResultHit.
+message SearchHit {
+  // Canonical UUID string.
+  string chunk_id = 1;
+  // Canonical UUID string.
+  string repository_id = 2;
+  string repository_name = 3;
+  string branch = 4;
+  string commit_sha = 5;
+  string file_path = 6;
+  int32 start_line = 7;
+  int32 end_line = 8;
+  optional string language = 9;
+  double score = 10;
+  string snippet = 11;
+}
+
+// One semantic search outcome. Projection of SearchResult.
+message SearchResult {
+  repeated SearchHit hits = 1;
+  // Points the vector backend returned but PostgreSQL did not confirm.
+  uint64 stale_dropped = 2;
+}
+
+// One dependency's contribution to the readiness report. Projection of
+// DependencyCheck; each dependency populates a distinct subset of the
+// optional fields, exactly as the REST projection does.
+message DependencyCheck {
+  string name = 1;
+  bool available = 2;
+  // Vector backend, available: configured collections and their status.
+  map<string, string> collections = 3;
+  // Vector backend, unavailable: the error kind.
+  optional string kind = 4;
+  // Vector backend or embedding provider, unavailable: the failure message.
+  optional string message = 5;
+  // Embedding provider, available: whether models are reachable.
+  optional bool models_available = 6;
+  // Embedding provider, available: the number of models.
+  optional uint64 model_count = 7;
+}
+
+// Readiness of the service's dependencies. Projection of ReadinessReport.
+message ReadinessReport {
+  bool ready = 1;
+  repeated DependencyCheck checks = 2;
+}
+
+// --- Request messages ---
+
+// Create a project. Maps REST POST /projects.
+message CreateProjectRequest {
+  string slug = 1;
+  string display_name = 2;
+  optional string description = 3;
+}
+
+// List every project. Maps REST GET /projects. Empty: no filters are
+// defined until cursor pagination lands (§5.3).
+message ListProjectsRequest {}
+
+// Fetch one project. Maps REST GET /projects/{project_id}.
+message GetProjectRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+}
+
+// Register a repository under a project. Maps REST POST
+// /projects/{project_id}/repositories.
+message RegisterRepositoryRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+  string remote_url = 2;
+  optional string name = 3;
+  optional string description = 4;
+  optional string local_path = 5;
+}
+
+// List repositories under a project. Maps REST GET
+// /projects/{project_id}/repositories.
+message ListRepositoriesRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+}
+
+// Fetch one repository. Maps REST GET
+// /projects/{project_id}/repositories/{repository_id}.
+message GetRepositoryRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+  // Canonical UUID string.
+  string repository_id = 2;
+}
+
+// Index one repository checkout on a branch. Maps REST POST
+// /projects/{project_id}/repositories/{repository_id}/index.
+message IndexRepositoryRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+  // Canonical UUID string.
+  string repository_id = 2;
+  // Unset selects the checkout's default branch.
+  optional string branch = 3;
+}
+
+// Run one semantic search inside a project scope. Maps REST POST
+// /projects/{project_id}/search.
+message SearchCodeRequest {
+  // Canonical UUID string.
+  string project_id = 1;
+  string query = 2;
+  // Unset searches every repository in the project.
+  optional string repository_id = 3;
+  // Unset uses the checkout's default branch.
+  optional string branch = 4;
+  // Unset uses the service default. Bounds are validated in the application
+  // layer, never by the wire contract (§7.1.1 rule 6).
+  optional int64 limit = 5;
+}
+
+// Probe dependency readiness. Maps REST GET /health/ready.
+message GetReadinessRequest {}
+
+// --- Response wrappers ---
+
+// ListProjectsResponse carries the list projection; gRPC status carries
+// success/failure, so no status discriminator field is defined.
+message ListProjectsResponse {
+  repeated Project projects = 1;
+}
+
+// ListRepositoriesResponse carries the list projection.
+message ListRepositoriesResponse {
+  repeated Repository repositories = 1;
+}

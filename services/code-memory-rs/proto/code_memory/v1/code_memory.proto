@@ -1,0 +1,91 @@
+// code_memory.v1 — the versioned gRPC wire contract for the Rust Core
+// (architecture doc §7.1, PD-26).
+//
+// STATUS: specification only (P4c). No Tonic server or client exists; this
+// package defines the wire contract a future gRPC runtime must implement.
+// The platform-evolution plan's P4c acceptance (Tonic server, HTTP/2) is NOT
+// met by these definitions alone.
+//
+// Canonical source: the application layer in src/application/ (commands.rs,
+// queries.rs, results.rs, service.rs). This service is a projection: every
+// RPC maps 1:1 to one ApplicationService method and one REST operation, and
+// carries equivalent application semantics (§7.1.1 rule 6). A future gRPC
+// adapter converts these messages into application commands/queries and
+// projects result contracts back — the same boundary REST uses.
+//
+// Versioning: the package name carries the version (code_memory.v1). Breaking
+// changes require a new package; additive optional fields and new field
+// numbers are non-breaking (§7.2 rule 2). Field numbers are never reused.
+//
+// Scope limits (deliberate):
+//
+// - Unary RPCs only. Streaming and replay (indexing progress, events) are
+//   P4f scope and depend on the durable job/event model (P4e); no streaming
+//   RPC is defined here so none can be mistaken for existing behaviour.
+// - No health-check service: liveness/readiness over gRPC will use the
+//   standard gRPC Health Checking Protocol at runtime-implementation time,
+//   which imports google.rpc / grpc.health protos outside this package.
+//   GetReadiness below is the application-level readiness projection (REST
+//   GET /health/ready), not a substitute for the health protocol.
+// - No googleapis or well-known-type imports anywhere in this package.
+// - No authentication, idempotency, deadline, or pagination fields: those
+//   are §5.2–§5.4 / §9 rules that land with their own stages, not with the
+//   contract specification.
+
+syntax = "proto3";
+
+package code_memory.v1;
+
+import "code_memory/v1/messages.proto";
+
+// CodeMemoryService serves the canonical application capabilities over gRPC.
+//
+// RPC-to-REST mapping (equivalent semantics, idiomatic transport status):
+//
+//   CreateProject      POST   /projects
+//   ListProjects       GET    /projects
+//   GetProject         GET    /projects/{project_id}
+//   RegisterRepository POST   /projects/{project_id}/repositories
+//   ListRepositories   GET    /projects/{project_id}/repositories
+//   GetRepository      GET    /projects/{project_id}/repositories/{repository_id}
+//   IndexRepository    POST   /projects/{project_id}/repositories/{repository_id}/index
+//   SearchCode         POST   /projects/{project_id}/search
+//   GetReadiness       GET    /health/ready
+//
+// Failures use gRPC status per §7.4, with the stable application error code
+// carried in an ErrorDetail (errors.proto): the application code is not
+// transport-specific.
+service CodeMemoryService {
+  // Create a project (ApplicationService::create_project).
+  rpc CreateProject(CreateProjectRequest) returns (Project);
+
+  // List every project, ordered by slug (ApplicationService::list_projects).
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+
+  // Fetch one project by identifier (ApplicationService::get_project).
+  rpc GetProject(GetProjectRequest) returns (Project);
+
+  // Register a repository under a project
+  // (ApplicationService::register_repository).
+  rpc RegisterRepository(RegisterRepositoryRequest) returns (Repository);
+
+  // List every repository under a project
+  // (ApplicationService::list_repositories).
+  rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+
+  // Fetch one repository by identifier
+  // (ApplicationService::get_repository).
+  rpc GetRepository(GetRepositoryRequest) returns (Repository);
+
+  // Index one repository checkout
+  // (ApplicationService::index_repository). Synchronous in both transports:
+  // the run completes before the response, matching REST.
+  rpc IndexRepository(IndexRepositoryRequest) returns (IndexRun);
+
+  // Run one semantic search inside a project scope
+  // (ApplicationService::search_code).
+  rpc SearchCode(SearchCodeRequest) returns (SearchResult);
+
+  // Probe dependency readiness (ApplicationService::readiness).
+  rpc GetReadiness(GetReadinessRequest) returns (ReadinessReport);
+}

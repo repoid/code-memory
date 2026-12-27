@@ -553,6 +553,14 @@ Neither transport specification is authoritative for business semantics:
 - **`.proto`** is authoritative for gRPC wire compatibility. It is not authoritative for application
   business semantics.
 
+**Spec locations (P4b, P4c).** The REST wire contract is
+`services/code-memory-rs/openapi/code-memory-rest.openapi.json` (§5.1). The gRPC wire contract is
+`services/code-memory-rs/proto/code_memory/v1/` (`code_memory.proto`, `messages.proto`,
+`errors.proto`): package `code_memory.v1`, unary-only, no googleapis or well-known-type imports,
+field numbering reserved against reuse, and traceable to the canonical contracts in
+`src/application/` (§7.1.1 rule 10). **These are specifications only**: no Tonic server or client
+exists, and the P4c runtime acceptance (Tonic, HTTP/2, streaming) remains unimplemented (§15.5).
+
 Both transports map to the **same** application commands, queries, events, and results. There are **not**
 two independently maintained business contracts.
 
@@ -1118,8 +1126,12 @@ adapters, asserting equivalent application semantics rather than identical wire 
   `{"status","error_code","message"}` body, framework rejections render their documented 400/415/422
   bodies, and — gated on `CODE_MEMORY_TEST_DATABASE_URL` — success-path response key sets equal the
   documented schema properties.
-- Validate gRPC messages against the `.proto` definitions. Not yet implemented (P4c scope; see
-  §15.4 and `platform-evolution-plan.md`).
+- Validate gRPC messages against the `.proto` definitions. **Specification validated (P4c):**
+  `tests/proto_contract.rs` compiles `proto/code_memory/v1/` with the system `protoc` (skipped
+  gracefully when absent), pins the package/syntax, forbids imports escaping the contract package,
+  enforces unique field numbers, and asserts the service and message field sets equal the canonical
+  `ApplicationService` surface. Behavioural validation against a running gRPC server lands with the
+  future Tonic runtime.
 - Assert that both transports report the **same stable application error codes** for the same
   failure, differing only in transport status representation (§7.3, §7.4). Deferred to P4d.
 
@@ -1132,9 +1144,10 @@ surfaced rather than silent; and **subscription disconnect does not cancel the d
 ### 13.4 Existing suites
 
 Rust: `conformance.rs` (18), `integration_pg.rs` (4), `integration_qdrant.rs` (7),
-`qualification.rs` (5), `rest_contract.rs` (9, P4b), plus lib unit tests — 104 passing ungated at
-the P4b commit (lib 54, application 7, conformance 18, integration_pg 4 early-return,
-integration_qdrant 7, qualification 5, rest_contract 9).
+`qualification.rs` (5), `rest_contract.rs` (9, P4b), `proto_contract.rs` (7, P4c), plus lib unit
+tests — 111 passing ungated at the P4c commit (lib 54, application 7, conformance 18,
+integration_pg 4 early-return, integration_qdrant 7, qualification 5, rest_contract 9,
+proto_contract 7).
 
 ### 13.5 Canonical-contract traceability (recommended)
 
@@ -1157,6 +1170,8 @@ owner authorization.
 - Shared application layer and thin REST transport (P4a, PD-27) — see §4.4.
 - REST/OpenAPI contract hardening (P4b) — hand-maintained OpenAPI 3.1 document and
   `tests/rest_contract.rs` validation suite (§5.1, §13.2, §15.4).
+- Protobuf/gRPC contract **specification** (P4c) — `proto/code_memory/v1/` and
+  `tests/proto_contract.rs`; no gRPC runtime (§7.1, §15.5).
 - Rust vector-backend contract and Qdrant adapter.
 - Existing Axum HTTP/JSON surface.
 - Existing Python Core and MCP interface.
@@ -1165,9 +1180,9 @@ owner authorization.
 
 The explicit Rust application/use-case façade (PD-27) is **no longer a prerequisite**: P4a
 implemented it (§4.4). REST/OpenAPI contract hardening (P4b) is **implemented** (§5.1, §13.2,
-§15.4). Remaining:
+§15.4). The Protobuf/gRPC contract **specification** (P4c) is **implemented — specification only,
+no runtime** (§7.1, §15.5). Remaining:
 
-- Protobuf/gRPC contract specification (P4c).
 - Shared application event definitions (P4e); the application error taxonomy half landed with P4a.
 - Cross-transport conformance fixtures (P4d).
 - Service authentication design (§9.3 — open).
@@ -1321,6 +1336,37 @@ Verified on top of `80b0310`:
   §15.2, untouched here.
 - No schema, domain-service, Python, Dashboard, container, configuration, dependency-manifest, or
   runtime behaviour change. No owner-decision status changed; P4c–P4f remain unauthorized.
+
+### 15.5 P4c completion record (Protobuf/gRPC contract specification)
+
+Verified on top of `aa67155`:
+
+- **Versioned contract.** `services/code-memory-rs/proto/code_memory/v1/` — `code_memory.proto`
+  (service `CodeMemoryService`, 9 unary RPCs, one per `ApplicationService` method, with an
+  explicit RPC↔REST mapping table), `messages.proto` (19 messages mirroring the canonical result
+  contracts, commands, queries, and request shapes field for field), `errors.proto` (`ErrorCategory`
+  mirroring `Category` and the `ErrorDetail` structured payload of §7.4). Package `code_memory.v1`;
+  proto3; explicit `optional` presence for every `Option` field; UUIDs as canonical strings and
+  timestamps as RFC 3339 strings, matching the REST wire shapes; field numbering documented as
+  never-reused with reservation rules.
+- **Deliberate scope limits.** Unary-only (streaming is P4f, dependent on P4e's durable job model);
+  no health-check service (the standard gRPC Health Checking Protocol requires googleapis imports
+  and lands with the runtime); no googleapis or well-known-type imports anywhere in the package; no
+  auth/idempotency/pagination fields (those are §5.2–§5.4/§9 stage scope).
+- **Validation.** `tests/proto_contract.rs` (7 tests) compiles all three files with the system
+  `protoc` into a descriptor set (skipped gracefully when `protoc` is absent) and pins the package,
+  syntax, import isolation, field-number uniqueness, the canonical unary RPC set with exact
+  request/response messages, the canonical message field sets in both directions, and the error
+  category mirror. `protoc` (libprotoc 37.0) compiles the package cleanly with no warnings.
+- `cargo fmt --check`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+  are clean. Ungated `cargo test`: **111 passed, 0 failed** (adds proto_contract 7 to the P4b count
+  of 104).
+- **Acceptance not met, stated explicitly.** The platform-evolution plan's P4c acceptance (Tonic
+  server, HTTP/2, streaming RPC) is **not** implemented; this stage delivers the versioned wire
+  contract specification and its validation only. A gRPC runtime requires its own implementation
+  authorization.
+- No Cargo dependency added; no Rust source, schema, migration, Python, Dashboard, container, or
+  runtime behaviour changed. No owner-decision status changed; P4d–P4f remain unauthorized.
 
 ---
 

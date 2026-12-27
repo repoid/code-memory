@@ -258,3 +258,25 @@ this section summarises what landed.
   Versioning prefixes, cursor pagination, and idempotency keys remain unimplemented future rules
   (architecture doc §5.2–§5.4); P4b deliberately preserved the existing surface. P4c–P4f remain
   unauthorized.
+
+## 11. Post-Stage-C update: P4c Protobuf/gRPC contract specification (PD-26)
+
+P4c specified the versioned gRPC wire contract; it added **no runtime**. The full record is in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§7.1 (spec locations) and §15.5 (completion record); this section summarises what landed.
+
+- **Contract package.** `proto/code_memory/v1/` — `code_memory.proto` (service
+  `CodeMemoryService`: 9 unary RPCs, one per `ApplicationService` method, with an explicit
+  RPC↔REST mapping), `messages.proto` (messages mirroring the canonical result contracts, commands,
+  and queries field for field), `errors.proto` (`ErrorCategory` mirroring `Category`; `ErrorDetail`
+  as the §7.4 structured error payload). proto3, package `code_memory.v1`, explicit `optional`
+  presence, no googleapis or well-known-type imports, never-reuse field numbering.
+- **Validation.** `tests/proto_contract.rs` (7 tests) compiles the package with the system `protoc`
+  (skipped gracefully when absent) and pins the package, imports, field numbers, RPC set, and
+  message field sets against the canonical contract. No Cargo dependency was added.
+- **Scope limits.** Unary-only (streaming is P4f/P4e scope); no health-check service; no
+  Tonic server or HTTP/2 endpoint. The plan's P4c runtime acceptance is **not met** and needs its
+  own authorization.
+- **Verification.** fmt/check/clippy clean; 111 tests pass ungated (proto_contract 7 added).
+- **Not changed.** Rust source, wire behaviour, dependencies, schema, migrations, Python, and every
+  owner-decision status. P4d–P4f remain unauthorized.
