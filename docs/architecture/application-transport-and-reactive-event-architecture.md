@@ -1174,7 +1174,15 @@ adapters, asserting equivalent application semantics rather than identical wire 
   `Category::Conflict` code constructed in `src/application/errors.rs` appears in it exactly once.
   Behavioural validation against a running gRPC server lands with the future Tonic runtime.
 - Assert that both transports report the **same stable application error codes** for the same
-  failure, differing only in transport status representation (§7.3, §7.4). Deferred to P4d.
+  failure, differing only in transport status representation (§7.3, §7.4). **Validated (P4d):**
+  `tests/transport_conformance.rs` runs one `ApplicationService` behind both a real Axum listener
+  and a real Tonic listener over loopback TCP, and drives a single shared fixture table through
+  both. For every fixture it asserts the two transports agree on the stable application error code,
+  the error category, and the message, and differ only in status representation (HTTP status vs
+  `tonic::Code`). Fixtures cover invalid input, unreachable-database failures, readiness, and —
+  gated on `CODE_MEMORY_TEST_DATABASE_URL` — not-found/conflict failures and a successful
+  cross-transport round trip. The suite reuses the existing doubles in `tests/common/mod.rs` and
+  adds no test dependency.
 
 ### 13.3 Event and replay tests
 
@@ -1225,7 +1233,7 @@ implemented it (§4.4). REST/OpenAPI contract hardening (P4b) is **implemented**
 no runtime** (§7.1, §15.5). Remaining:
 
 - Shared application event definitions (P4e); the application error taxonomy half landed with P4a.
-- Cross-transport conformance fixtures (P4d).
+- Cross-transport conformance fixtures (P4d) — **landed**; see §13.2.
 - Service authentication design (§9.3 — open).
 - Dashboard architecture and Dioxus Fullstack integration.
 - Durable job/event/replay design (§6).

@@ -347,3 +347,46 @@ record is in
 - **Not changed.** Handlers, DTOs, routes, schema, migrations, Python, Qdrant, Redis, Compose, and
   every owner-decision status. Streaming RPC, SSE, replay, and reconnection remain P4f scope; the
   health protocol remains deferred; P4d–P4f remain unauthorized.
+
+## 14. Post-Stage-C update: P4d cross-transport conformance (PD-26, PD-27)
+
+P4d landed the behavioural conformance layer between the two transports. The full record is in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§13.2; this section summarises what landed.
+
+- **Harness.** `tests/transport_conformance.rs` (878 lines) binds both a real Axum listener and a
+  real Tonic listener on loopback ephemeral ports and serves them from **one** `ApplicationService`
+  instance, exactly as `src/main.rs` does in production. Every fixture is expressed once as a
+  transport-independent `Scenario` and executed over both transports; a `Fixture` pairs each
+  scenario with the expected stable application code, `Category`, REST HTTP status, and
+  `tonic::Code`. `assert_parity` then requires the two transports to agree on the stable code, the
+  error category, and the message, and to differ **only** in status representation — the §13.1
+  behavioural-parity rule, not byte-level equivalence. gRPC observations are decoded from the
+  status's `Any<ErrorDetail>` payload with the same `errors::error_detail_from_status` projection
+  the server uses.
+- **Fixtures.** 16 ungated fixtures in two groups: 8 invalid-input cases (5 malformed-identifier
+  routes → `tool_input_error`, empty search query, and search limits below/above the allowed range
+  → `invalid_search_*_error`; REST 422 / `INVALID_ARGUMENT`) and 8 unreachable-database cases across
+  the registry, indexing, and search paths (REST 500 / `INTERNAL` / `registry_error`, with valid
+  identifiers so only the database fails). Readiness is asserted separately: both transports report
+  the same check names, order, and availability with `postgres` unavailable, differing only in
+  representation (REST 503 JSON body vs `GetReadiness` `OK` with `ready: false`).
+- **PG-gated fixtures.** Two further tests run only when `CODE_MEMORY_TEST_DATABASE_URL` is set:
+  not-found and duplicate-slug projection over both transports (REST 404/409 vs
+  `NOT_FOUND`/`ALREADY_EXISTS`, same stable codes), and a success round trip in which a project
+  created over gRPC is readable and listable over REST and vice versa. Both clean up the rows they
+  create and use unique slugs.
+- **Restraint.** The suite adds no test dependency and no production code: it reuses the
+  `MockBackend`/`StubEmbeddings` doubles from `tests/common/mod.rs`, changes no handler, DTO,
+  route, proto, OpenAPI document, schema, migration, or dependency, and asserts the contracts that
+  already exist rather than reshaping them.
+- **Verification.** fmt/check/clippy (`-D warnings`) clean; 145 tests pass ungated (the 5 new
+  conformance tests on top of the previous 140). Gated run: `transport_conformance` 5/5 with no
+  skips, and the remaining suites unchanged — `integration_pg` still 3/4 with the same pre-existing
+  failure recorded in the architecture doc §15.2, reproduced by the shared `fixture()` helper's
+  fixed `rs-<name>` slug colliding with a leftover row in the shared test database; it is a test
+  isolation defect unrelated to P4d and was left unfixed by design.
+- **Not changed.** Production code, wire contracts, proto definitions, OpenAPI, schema,
+  migrations, Python, Qdrant, Redis, Compose, and every owner-decision status. P4e (durable
+  jobs/events) and P4f (streaming/SSE/replay) remain unauthorized; the health protocol remains
+  deferred.

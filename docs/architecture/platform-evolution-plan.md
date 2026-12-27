@@ -887,7 +887,15 @@ does **not** include streaming. Streaming RPC, SSE, durable event replay, and re
 implementation has moved into P4c. The standard gRPC Health Checking Protocol is
 **deferred/unassigned**: it is distinct from the application-level `GetReadiness` RPC (part of the
 P4c unary surface, mapping REST `GET /health/ready`), requires googleapis imports outside
-`code_memory.v1`, and no phase has been authorized to implement it. P4d–P4f are **not started**. P1 is
+`code_memory.v1`, and no phase has been authorized to implement it. **P4d (cross-transport
+conformance) is implemented and completed**:
+`services/code-memory-rs/tests/transport_conformance.rs` drives one shared fixture table through a
+real Axum listener and a real Tonic listener backed by the same `ApplicationService`, asserting that
+both transports report the same stable application error code, error category, and message and
+differ only in transport status representation (HTTP status vs `tonic::Code`), plus readiness
+equivalence and — gated on `CODE_MEMORY_TEST_DATABASE_URL` — not-found/conflict projection and a
+successful cross-transport round trip. No production code, wire contract, Protobuf, OpenAPI, schema,
+or dependency changed. **P4e–P4f are not started.** P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate
