@@ -1,17 +1,16 @@
 // code_memory.v1 — the versioned gRPC wire contract for the Rust Core
 // (architecture doc §7.1, PD-26).
 //
-// STATUS: specification only (P4c). No Tonic server or client exists; this
-// package defines the wire contract a future gRPC runtime must implement.
-// The platform-evolution plan's P4c acceptance (Tonic server, HTTP/2) is NOT
-// met by these definitions alone.
+// STATUS: implemented (P4c). The Tonic server in src/transport/grpc/ serves
+// every RPC below over HTTP/2; the package defines the wire contract the
+// runtime implements.
 //
 // Canonical source: the application layer in src/application/ (commands.rs,
 // queries.rs, results.rs, service.rs). This service is a projection: every
 // RPC maps 1:1 to one ApplicationService method and one REST operation, and
-// carries equivalent application semantics (§7.1.1 rule 6). A future gRPC
-// adapter converts these messages into application commands/queries and
-// projects result contracts back — the same boundary REST uses.
+// carries equivalent application semantics (§7.1.1 rule 6). The gRPC adapter
+// converts these messages into application commands/queries and projects
+// result contracts back — the same boundary REST uses.
 //
 // Versioning: the package name carries the version (code_memory.v1). Breaking
 // changes require a new package; additive optional fields and new field

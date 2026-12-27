@@ -308,3 +308,42 @@ A bounded correction pass addressed three review findings on the completed P4b/P
 - **Not changed.** Handlers, DTOs, routes, wire behaviour, dependencies, schema, migrations,
   Python, Qdrant, Redis, Compose, and every owner-decision status. Tonic/HTTP-2/streaming runtime
   and the health protocol remain unimplemented; P4d–P4f remain unauthorized.
+
+## 13. Post-Stage-C update: P4c unary gRPC runtime (PD-26)
+
+P4c implemented the unary gRPC runtime over the versioned `code_memory.v1` contract. The full
+record is in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§15.7; this section summarises what landed.
+
+- **Runtime.** `src/transport/grpc/` — a Tonic service adapter (`mod.rs`) serving all 9 unary RPCs
+  over HTTP/2, one per `ApplicationService` method, with `From` projections from application
+  results to Protobuf messages, and `errors.rs` implementing the §7.4 deterministic status
+  projection (including the `Conflict` split by stable error code, failing closed to `INTERNAL`
+  for unknown codes). No gRPC type reaches the application or domain layer; REST behaviour is
+  unchanged.
+- **Error-detail carrier.** Status details carry a serialized `prost_types::Any` of
+  `code_memory.v1.ErrorDetail` rather than a `google.rpc.Status` envelope, because the contract
+  package forbids googleapis imports; the stable application code travels in the payload either
+  way.
+- **Server wiring.** `src/main.rs` serves REST and gRPC from one `ApplicationService` instance:
+  both listeners bind before serving, a single broadcast channel drives graceful shutdown of both,
+  and the vector backend closes exactly once. `src/config.rs` adds `CORE_GRPC_HOST`/`CORE_GRPC_PORT`
+  (defaults `127.0.0.1:8002`, loopback-only; Rust Core is absent from Compose, so no container or
+  Compose change).
+- **Dependencies.** `tonic 0.14` (`transport`, `codegen`, `router`), `tonic-prost`, `prost`,
+  `prost-types`, `bytes`; `tonic-prost-build` as a build dependency; `build.rs` compiles the three
+  contract protos with server and client codegen.
+- **Validation.** `tests/grpc_transport.rs` (4 tests, ungated) drives a real TCP/HTTP/2 server and
+  generated client over an unreachable-database service: readiness `OK` with payload, invalid UUID
+  → `INVALID_ARGUMENT`/`tool_input_error`, registry database failure → `INTERNAL`/`registry_error`
+  (the registry's `map_sqlx` classifies driver errors as `Internal`, correcting the earlier plan
+  assumption of `UNAVAILABLE`), and list/create routing. `tests/grpc_integration_pg.rs` (2 tests,
+  PG-gated) runs the full lifecycle over HTTP/2 against real PostgreSQL and a temporary git
+  checkout, plus stable error codes for duplicate-slug and unknown-id cases.
+- **Verification.** fmt/check/clippy clean; 130 tests pass ungated; gated run: `grpc_integration_pg`
+  2/2, `rest_contract` 11/11, `proto_contract` 12/12, `integration_pg` 3/4 with the same
+  pre-existing failure recorded in the architecture doc §15.2.
+- **Not changed.** Handlers, DTOs, routes, schema, migrations, Python, Qdrant, Redis, Compose, and
+  every owner-decision status. Streaming RPC, SSE, replay, and reconnection remain P4f scope; the
+  health protocol remains deferred; P4d–P4f remain unauthorized.

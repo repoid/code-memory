@@ -266,7 +266,7 @@ Both interfaces invoke the **same application layer** (PD-27), which sits above 
 and `src/reconcile.rs`. The shared application layer now exists (P4a): `src/application/service.rs`
 owns the use cases, maps domain results into transport-independent result contracts in
 `src/application/results.rs`, and the REST handlers are thin adapters over it. The gRPC adapter (P4c)
-will invoke the same `ApplicationService` and the same result contracts once implemented.
+invokes the same `ApplicationService` and the same result contracts.
 
 The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP clients. Parity is
 behavioural (PD-14), enforced through shared conformance fixtures, not transport-level equivalence.
@@ -779,7 +779,8 @@ behaviour (§7.1 of
 - **REST/JSON (Axum)** — implemented. Resource-oriented paths under a versioned prefix, cursor
   pagination, structured error responses with stable application codes, and HTTP status mapping
   documented in that document §7.3.
-- **gRPC/Protobuf (Tonic)** — approved, not implemented. Unary methods (P4c) and streaming methods
+- **gRPC/Protobuf (Tonic)** — unary implemented (P4c). Tonic server over HTTP/2 serving the
+  versioned `code_memory.v1` contract, mapped to the shared `ApplicationService`; streaming methods
   (P4f, dependent on P4e) with the same application commands, queries, events, and results; gRPC
   status mapping in §7.4 of that document.
 
@@ -866,18 +867,19 @@ reproduce). Error mapping is specified and tested; versioning, pagination, and i
 **specified-but-unimplemented** future-evolution rules (architecture doc §5.2–§5.4) — the current
 surface has no URL version prefix, cursor pagination, or idempotency keys, and P4b deliberately
 preserved the existing behaviour rather than adding them — and **P4c (gRPC/Protobuf surface) is
-specified but its runtime acceptance is NOT
-met**: the versioned wire contract exists at `services/code-memory-rs/proto/code_memory/v1/`
+specified and its unary runtime is implemented**: the versioned wire contract exists at
+`services/code-memory-rs/proto/code_memory/v1/`
 (package `code_memory.v1`, 9 unary RPCs mirroring `ApplicationService`, structured error detail per
-§7.4, validated by `tests/proto_contract.rs` with the system `protoc`), but there is no Tonic
-server, no HTTP/2 gRPC endpoint, and no streaming RPC; the P4c acceptance criteria above remain
-unimplemented and require their own implementation authorization. A correction pass hardened
+§7.4, validated by `tests/proto_contract.rs` with the system `protoc`), and a Tonic server serves
+it over HTTP/2 from `services/code-memory-rs/src/transport/grpc/` (loopback-only,
+`CORE_GRPC_HOST`/`CORE_GRPC_PORT`, defaults `127.0.0.1:8002`), mapped to the shared
+`ApplicationService` with the deterministic §7.4 error projection; there is no streaming RPC —
+streaming, replay, and reconnection remain P4f scope. A correction pass hardened
 `tests/proto_contract.rs` to 12 tests — descriptor-level wire-identity pinning (field name, tag
 number, cardinality, type, reserved-number/name reuse) and a deterministic gRPC error projection
 that splits `Conflict` by stable error code into `ALREADY_EXISTS` (uniqueness) vs
 `FAILED_PRECONDITION` (state), with the table pinned in both directions against the `.proto` header
-and `src/application/errors.rs` (architecture doc §7.4, §15.6) — while the P4c runtime acceptance
-above stays unmet. **Phase boundary (corrected):** P4c is the **unary** gRPC runtime — Tonic
+and `src/application/errors.rs` (architecture doc §7.4, §15.6). **Phase boundary (corrected):** P4c is the **unary** gRPC runtime — Tonic
 server/client over HTTP/2 against the versioned `code_memory.v1` contract, unary RPCs mapped to the
 shared `ApplicationService` with the same application semantics and stable error codes as REST; it
 does **not** include streaming. Streaming RPC, SSE, durable event replay, and reconnection are

@@ -29,6 +29,8 @@ pub const DEFAULT_INDEXING_WORKERS: i64 = 1;
 pub const DEFAULT_RECONCILE_INTERVAL_SECONDS: i64 = 0;
 pub const DEFAULT_CORE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CORE_PORT: u16 = 8001;
+pub const DEFAULT_CORE_GRPC_HOST: &str = "127.0.0.1";
+pub const DEFAULT_CORE_GRPC_PORT: u16 = 8002;
 pub const DEFAULT_EMBEDDING_MODEL: &str = "unsloth/Qwen3-Embedding-0.6B";
 pub const DEFAULT_WORKSPACE_ROOT: &str = "/repos";
 pub const DEFAULT_APP_ENV: &str = "development";
@@ -62,6 +64,8 @@ pub struct Settings {
     pub app_env: String,
     pub core_host: String,
     pub core_port: u16,
+    pub core_grpc_host: String,
+    pub core_grpc_port: u16,
 }
 
 impl Settings {
@@ -215,14 +219,10 @@ impl Settings {
             return Err(invalid("WORKSPACE_ROOT", "must be an absolute path"));
         }
 
-        let core_port: u16 = optional("CORE_PORT")
-            .map(|value| {
-                value
-                    .parse::<u16>()
-                    .map_err(|_| invalid("CORE_PORT", "must be an integer between 0 and 65535"))
-            })
-            .transpose()?
-            .unwrap_or(DEFAULT_CORE_PORT);
+        let core_port =
+            parse_port("CORE_PORT", optional("CORE_PORT"))?.unwrap_or(DEFAULT_CORE_PORT);
+        let core_grpc_port = parse_port("CORE_GRPC_PORT", optional("CORE_GRPC_PORT"))?
+            .unwrap_or(DEFAULT_CORE_GRPC_PORT);
 
         Ok(Self {
             database_url,
@@ -255,6 +255,8 @@ impl Settings {
             app_env,
             core_host: defaulted("CORE_HOST", DEFAULT_CORE_HOST),
             core_port,
+            core_grpc_host: defaulted("CORE_GRPC_HOST", DEFAULT_CORE_GRPC_HOST),
+            core_grpc_port,
         })
     }
 
@@ -265,6 +267,10 @@ impl Settings {
 
     pub fn listen_addr(&self) -> String {
         format!("{}:{}", self.core_host, self.core_port)
+    }
+
+    pub fn grpc_listen_addr(&self) -> String {
+        format!("{}:{}", self.core_grpc_host, self.core_grpc_port)
     }
 
     /// The three collections Rust Core manages, in declaration order.
@@ -298,6 +304,16 @@ fn missing(name: &str) -> VectorStoreError {
 
 fn invalid(name: &str, reason: &str) -> VectorStoreError {
     VectorStoreError::config(format!("{}: {}", name, reason), "config")
+}
+
+fn parse_port(name: &str, value: Option<String>) -> Result<Option<u16>, VectorStoreError> {
+    value
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .map_err(|_| invalid(name, "must be an integer between 0 and 65535"))
+        })
+        .transpose()
 }
 
 fn parse_range(

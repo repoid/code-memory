@@ -558,8 +558,9 @@ Neither transport specification is authoritative for business semantics:
 `services/code-memory-rs/proto/code_memory/v1/` (`code_memory.proto`, `messages.proto`,
 `errors.proto`): package `code_memory.v1`, unary-only, no googleapis or well-known-type imports,
 field numbering reserved against reuse, and traceable to the canonical contracts in
-`src/application/` (§7.1.1 rule 10). **These are specifications only**: no Tonic server or client
-exists, and the P4c runtime acceptance (Tonic, HTTP/2, unary RPC) remains unimplemented (§15.5).
+`src/application/` (§7.1.1 rule 10). The Protobuf package is the wire contract the Tonic runtime
+serves: unary RPCs are implemented in `services/code-memory-rs/src/transport/grpc/` over HTTP/2
+(§15.7); streaming remains P4f scope.
 
 Both transports map to the **same** application commands, queries, events, and results. There are **not**
 two independently maintained business contracts.
@@ -1463,6 +1464,54 @@ Verified on top of `5df8951`, addressing three review findings only — no new a
   remains deferred; P4d–P4f remain unauthorized. No owner-decision status changed. No Cargo
   dependency added; no handler, DTO, route, schema, migration, Python, Dashboard, container, vector
   backend, Redis, or Compose change.
+
+### 15.7 P4c runtime completion record (unary gRPC transport)
+
+Verified on top of `92e0712`, implementing the P4c runtime acceptance for the versioned
+`code_memory.v1` contract:
+
+- **Runtime.** `services/code-memory-rs/src/transport/grpc/` — `mod.rs` (Tonic service adapter:
+  all 9 unary RPCs, one per `ApplicationService` method, with the RPC↔REST mapping table in the
+  module docs; `From` projections from application results to Protobuf messages) and `errors.rs`
+  (`AppError → tonic::Status` mapping implementing the §7.4 deterministic projection, including the
+  `Conflict` split by stable error code with unknown codes failing closed to `INTERNAL`). Both live
+  in the transport layer; no gRPC type reaches the application or domain layer, and no business
+  logic is duplicated.
+- **Error-detail carrier (deviation, documented).** Status details carry a serialized
+  `prost_types::Any { type_url: "type.googleapis.com/code_memory.v1.ErrorDetail", ... }` rather
+  than a `google.rpc.Status` envelope, because §7.1 forbids googleapis imports in the contract
+  package and the standard envelope would require importing `google/rpc/status.proto`. The stable
+  application code travels in the `ErrorDetail` payload either way.
+- **Server wiring.** `src/main.rs` serves REST (Axum) and gRPC (Tonic) from the same
+  `ApplicationService` instance: both listeners bind before serving (bind failure is fatal), a
+  single broadcast channel drives graceful shutdown of both servers, and the vector backend is
+  closed exactly once after both shut down. `src/config.rs` adds `CORE_GRPC_HOST`/`CORE_GRPC_PORT`
+  (defaults `127.0.0.1:8002`, loopback-only; Rust Core is absent from Compose, so no container or
+  Compose change).
+- **Dependencies.** `tonic 0.14` (features `transport`, `codegen`, `router`), `tonic-prost`,
+  `prost`, `prost-types`, `bytes`, plus `tonic-prost-build` as a build dependency; `build.rs`
+  compiles the three contract protos with server and client codegen. No other dependency changed.
+- **Validation.** `tests/grpc_transport.rs` (4 tests, ungated) drives a real TCP/HTTP/2 server and
+  the generated client over an unreachable-database `ApplicationService`: readiness returns `OK`
+  with the readiness payload; invalid UUIDs map to `INVALID_ARGUMENT`/`tool_input_error`; registry
+  database failures map to `INTERNAL`/`registry_error` (the registry's `map_sqlx` classifies driver
+  errors as `Internal`, correcting the earlier plan assumption of `UNAVAILABLE`); list/create RPCs
+  route and project correctly. `tests/grpc_integration_pg.rs` (2 tests, PG-gated) runs the full
+  lifecycle over HTTP/2 against real PostgreSQL and a temporary git checkout (create → get → list
+  project, register → get → list repository, index, search, readiness) plus stable error codes for
+  duplicate-slug `ALREADY_EXISTS`/`project_slug_conflict_error` and unknown-id `NOT_FOUND`.
+- **Verification.** `cargo fmt --check`, `cargo check --all-targets`, and
+  `cargo clippy --all-targets -- -D warnings` clean. Ungated `cargo test`: **130 passed, 0 failed**
+  (adds grpc_transport 4 and grpc_integration_pg 2 — skipped without the env var). Gated run with
+  `CODE_MEMORY_TEST_DATABASE_URL`:
+  `grpc_integration_pg` 2/2; `rest_contract` 11/11; `proto_contract` 12/12; `integration_pg` 3/4
+  with the same pre-existing `reconcile_classifies_backend_points_against_postgres` failure recorded
+  in §15.2, untouched here.
+- **Status preserved.** Streaming RPC, SSE, durable event replay, and reconnection remain **P4f**
+  scope (dependent on P4e); the standard gRPC Health Checking Protocol remains deferred/unassigned;
+  P4d–P4f remain unauthorized. No owner-decision status changed. REST behaviour is unchanged; no
+  handler, DTO, route, schema, migration, Python, Dashboard, container, vector backend, Redis, or
+  Compose change.
 
 ---
 

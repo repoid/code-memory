@@ -17,9 +17,9 @@
 //!   number, cardinality, and type against the canonical wire table, and the
 //!   `.proto` text pins tag numbers even where `protoc` is unavailable.
 //!
-//! No Tonic runtime exists; these tests validate the specification only. The
-//! platform-evolution plan's P4c acceptance (Tonic server, HTTP/2) remains
-//! unimplemented.
+//! These tests validate the contract the Tonic runtime in src/transport/grpc/
+//! serves (P4c); the runtime itself is covered by tests/grpc_transport.rs and
+//! tests/grpc_integration_pg.rs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

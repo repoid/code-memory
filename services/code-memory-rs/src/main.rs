@@ -2,12 +2,14 @@
 //!
 //! Configuration is parsed and validated, the vector backend is constructed and
 //! qualified, the three collections are ensured, PostgreSQL is connected and its
-//! schema gate evaluated, and the process serves the application surface until a
-//! termination signal arrives. The backend is closed exactly once, by the service
-//! that owns it.
+//! schema gate evaluated, and the process serves the application surface over
+//! both transports — the REST transport (HTTP/1.1) and the gRPC transport
+//! (HTTP/2) — until a termination signal arrives. The backend is closed exactly
+//! once, by the service that owns it.
 //!
-//! Route registration belongs to the REST transport
-//! ([`code_memory_rs::transport::rest::router`]); this entry point owns only
+//! Route and RPC registration belong to the transports
+//! ([`code_memory_rs::transport::rest::router`] and
+//! [`code_memory_rs::transport::grpc::service`]); this entry point owns only
 //! process startup, dependency composition, binding, serving, and graceful
 //! shutdown.
 //!
@@ -25,7 +27,7 @@ use code_memory_rs::embedding::OpenAiEmbeddingProvider;
 use code_memory_rs::errors::VectorStoreError;
 use code_memory_rs::factory::{create_backend, validate_qualification};
 use code_memory_rs::pg::PgStore;
-use code_memory_rs::transport::rest;
+use code_memory_rs::transport::{grpc, rest};
 
 #[tokio::main]
 async fn main() {
@@ -48,6 +50,7 @@ async fn run() -> Result<(), VectorStoreError> {
         backend = %settings.vector_backend,
         config_mode = settings.vector_config_mode.as_str(),
         listen = %settings.listen_addr(),
+        grpc_listen = %settings.grpc_listen_addr(),
         "Configuration validated"
     );
 
@@ -100,21 +103,57 @@ async fn run() -> Result<(), VectorStoreError> {
         settings.clone(),
     );
 
-    let app = rest::router(service);
+    let app = rest::router(service.clone());
+    let grpc_router = tonic::transport::Server::builder().add_service(grpc::service(service));
 
-    let listener = tokio::net::TcpListener::bind(settings.listen_addr())
+    // Both listeners bind before either serves, so a failed bind is fatal and
+    // neither transport is half-exposed.
+    let rest_listener = tokio::net::TcpListener::bind(settings.listen_addr())
         .await
         .map_err(|error| {
             VectorStoreError::backend_unavailable(format!("Listen failed: {}", error), "listen")
         })?;
-    info!(addr = %settings.listen_addr(), "Rust Core listening");
+    let grpc_incoming = tonic::transport::server::TcpIncoming::from(
+        tokio::net::TcpListener::bind(settings.grpc_listen_addr())
+            .await
+            .map_err(|error| {
+                VectorStoreError::backend_unavailable(
+                    format!("gRPC listen failed: {}", error),
+                    "listen",
+                )
+            })?,
+    );
+    info!(
+        addr = %settings.listen_addr(),
+        grpc_addr = %settings.grpc_listen_addr(),
+        "Rust Core listening"
+    );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|error| {
-            VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve")
-        })?;
+    // One shutdown signal drives both servers so neither is dropped mid-flight
+    // while the other is still draining.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
+    let mut grpc_shutdown = shutdown_rx.resubscribe();
+    let signal = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+
+    let rest_serve = axum::serve(rest_listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown_rx.recv().await;
+    });
+    let grpc_serve = grpc_router.serve_with_incoming_shutdown(grpc_incoming, async move {
+        let _ = grpc_shutdown.recv().await;
+    });
+
+    let (rest_result, grpc_result) = tokio::join!(rest_serve, grpc_serve);
+
+    rest_result.map_err(|error| {
+        VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve")
+    })?;
+    grpc_result.map_err(|error| {
+        VectorStoreError::backend_unavailable(format!("gRPC serve failed: {}", error), "serve")
+    })?;
+    signal.abort();
 
     created.backend.close().await?;
     info!("Rust Core stopped");
