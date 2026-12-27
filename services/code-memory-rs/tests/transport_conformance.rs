@@ -27,13 +27,18 @@
 //! `CODE_MEMORY_TEST_DATABASE_URL`, adds the NotFound and Conflict projections
 //! and the cross-transport success round-trip, which need a real database.
 //!
+//! The gated tier is cleanup failure-safe: every project a test creates is
+//! recorded the moment it exists, and [`run_gated`] deletes exactly those rows
+//! whether the body completed, returned early, or panicked.
+//!
 //! The harness doubles (`MockBackend`, `StubEmbeddings`) come from `common`, so
 //! no parallel test framework is introduced.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use common::{MockBackend, StubEmbeddings};
 use uuid::Uuid;
@@ -700,13 +705,95 @@ async fn readiness_reports_equivalent_semantics_with_transport_specific_status()
 // Gated: the projections that need a real database.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn not_found_and_conflict_failures_project_equivalently_over_both_transports() {
+/// The projects one gated test created, and the pool that removes them.
+///
+/// Cleanup is driven by [`run_gated`] rather than by `Drop`, so it can await:
+/// every id is recorded the moment its project is created, and the wrapper
+/// deletes exactly those rows whether the body completed, returned early, or
+/// panicked. Cloning shares the recorded ids, so the body can own a tracker
+/// while the wrapper keeps the authoritative one.
+#[derive(Clone)]
+struct ProjectTracker {
+    url: String,
+    pool: sqlx::PgPool,
+    created: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl ProjectTracker {
+    async fn connect(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            pool: sqlx::PgPool::connect(url).await.expect("cleanup pool"),
+            created: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Record a project this test created, so cleanup can remove it.
+    fn track(&self, id: Uuid) {
+        self.created.lock().expect("created lock").push(id);
+    }
+
+    /// Delete only the projects this test created.
+    ///
+    /// Failures are returned rather than raised: a cleanup problem must never
+    /// replace the test's own result.
+    async fn cleanup(&self) -> Vec<String> {
+        let ids: Vec<Uuid> = self.created.lock().expect("created lock").clone();
+        let mut failures = Vec::new();
+        for id in ids {
+            if let Err(error) = sqlx::query("DELETE FROM projects WHERE id = $1")
+                .bind(id)
+                .execute(&self.pool)
+                .await
+            {
+                failures.push(format!("project {id}: {error}"));
+            }
+        }
+        failures
+    }
+}
+
+/// Run one gated conformance body, then delete every project it created.
+///
+/// The body runs as a task so an assertion failure inside it surfaces as a
+/// `JoinError` instead of unwinding past the cleanup. Cleanup then runs
+/// unconditionally; cleanup failures are reported and only fail the test when
+/// the body itself passed, so they never mask the original failure.
+async fn run_gated<B, Fut>(body: B)
+where
+    B: FnOnce(ProjectTracker) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let Some(url) = database_url() else {
         eprintln!("skipped: CODE_MEMORY_TEST_DATABASE_URL is not set");
         return;
     };
-    let mut harness = spawn_harness(pg_service(&url).await).await;
+    let tracker = ProjectTracker::connect(&url).await;
+    let outcome = tokio::spawn(body(tracker.clone())).await;
+    let failures = tracker.cleanup().await;
+    for failure in &failures {
+        eprintln!("conformance cleanup failed: {failure}");
+    }
+    if let Err(error) = outcome {
+        match error.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(error) => panic!("conformance body failed: {error}"),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "conformance cleanup failed: {}",
+        failures.join("; ")
+    );
+}
+
+#[tokio::test]
+async fn not_found_and_conflict_failures_project_equivalently_over_both_transports() {
+    run_gated(not_found_and_conflict_failures).await;
+}
+
+async fn not_found_and_conflict_failures(tracker: ProjectTracker) {
+    let mut harness = spawn_harness(pg_service(&tracker.url).await).await;
     let client = reqwest::Client::new();
 
     // NotFound is the one category whose projection is unambiguous on both
@@ -738,6 +825,7 @@ async fn not_found_and_conflict_failures_project_equivalently_over_both_transpor
     let body: serde_json::Value = created.json().await.expect("json body");
     let project_id =
         Uuid::parse_str(body["project"]["id"].as_str().expect("project id")).expect("project uuid");
+    tracker.track(project_id);
 
     // Registering the same slug again is a uniqueness conflict: 409 over REST,
     // ALREADY_EXISTS over gRPC, and the same stable code on both.
@@ -750,22 +838,15 @@ async fn not_found_and_conflict_failures_project_equivalently_over_both_transpor
         grpc_code: tonic::Code::AlreadyExists,
     };
     assert_parity(&mut harness, &conflict).await;
-
-    let cleanup = sqlx::PgPool::connect(&url).await.expect("cleanup pool");
-    sqlx::query("DELETE FROM projects WHERE id = $1")
-        .bind(project_id)
-        .execute(&cleanup)
-        .await
-        .expect("project cleaned up");
 }
 
 #[tokio::test]
 async fn a_project_created_over_one_transport_is_readable_over_the_other() {
-    let Some(url) = database_url() else {
-        eprintln!("skipped: CODE_MEMORY_TEST_DATABASE_URL is not set");
-        return;
-    };
-    let mut harness = spawn_harness(pg_service(&url).await).await;
+    run_gated(cross_transport_round_trip).await;
+}
+
+async fn cross_transport_round_trip(tracker: ProjectTracker) {
+    let mut harness = spawn_harness(pg_service(&tracker.url).await).await;
     let client = reqwest::Client::new();
 
     // Created over gRPC, read back over REST.
@@ -780,6 +861,7 @@ async fn a_project_created_over_one_transport_is_readable_over_the_other() {
         .await
         .expect("create over grpc")
         .into_inner();
+    tracker.track(Uuid::parse_str(&created.id).expect("project uuid"));
     assert_eq!(created.slug, grpc_slug);
 
     let fetched = client
@@ -810,6 +892,7 @@ async fn a_project_created_over_one_transport_is_readable_over_the_other() {
         .as_str()
         .expect("project id")
         .to_string();
+    tracker.track(Uuid::parse_str(&rest_project_id).expect("project uuid"));
 
     let fetched_grpc = harness
         .grpc
@@ -866,13 +949,4 @@ async fn a_project_created_over_one_transport_is_readable_over_the_other() {
             .any(|project| project.id == rest_project_id),
         "the REST-created project must appear in the gRPC listing"
     );
-
-    let cleanup = sqlx::PgPool::connect(&url).await.expect("cleanup pool");
-    for id in [created.id, rest_project_id] {
-        sqlx::query("DELETE FROM projects WHERE id = $1")
-            .bind(Uuid::parse_str(&id).expect("uuid"))
-            .execute(&cleanup)
-            .await
-            .expect("project cleaned up");
-    }
 }
