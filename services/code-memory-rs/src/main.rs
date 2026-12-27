@@ -160,25 +160,25 @@ async fn run() -> Result<(), VectorStoreError> {
     };
 
     // Both completion paths are awaited; an unexpected exit from either
-    // transport has already triggered the other's shutdown.
-    let (rest_result, grpc_result) = lifecycle.join(rest_serve, grpc_serve).await;
+    // transport has already triggered the other's shutdown. The outcome
+    // records which transport completed first so failure precedence follows
+    // completion order, not argument position.
+    let outcome = lifecycle.join(rest_serve, grpc_serve).await;
     // The signal task has fired or is no longer needed; never leak it.
     signal.abort();
-    if let (Err(rest_error), Err(grpc_error)) = (&rest_result, &grpc_result) {
+    if let (Err(rest_error), Err(grpc_error)) = (&outcome.rest, &outcome.grpc) {
         warn!(%rest_error, %grpc_error, "Both transports failed");
     }
 
     // Backend cleanup runs exactly once, including when a server failed; the
-    // first serving error stays observable.
-    let serving = (
-        rest_result.map_err(|error| {
-            VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve")
-        }),
-        grpc_result.map_err(|error| {
+    // first serving failure in completion order stays observable.
+    let first_failure = outcome.first_failure(
+        |error| VectorStoreError::backend_unavailable(format!("Serve failed: {}", error), "serve"),
+        |error| {
             VectorStoreError::backend_unavailable(format!("gRPC serve failed: {}", error), "serve")
-        }),
+        },
     );
-    lifecycle::finish(serving, created.backend.close()).await?;
+    lifecycle::finish(first_failure, created.backend.close()).await?;
     info!("Rust Core stopped");
     Ok(())
 }

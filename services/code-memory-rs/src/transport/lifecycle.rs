@@ -4,14 +4,58 @@
 //! termination or serving error from either transport initiates graceful
 //! shutdown of the other, so the process never keeps serving on a healthy
 //! transport while the other has already died. Both server completion paths
-//! are always awaited, the original serving error stays observable, and the
-//! owned backend is closed exactly once — including when a server failed.
+//! are always awaited, the first serving failure in completion order stays
+//! observable, and the owned backend is closed exactly once — including when
+//! a server failed.
 
 use std::future::Future;
 
 use tokio::sync::broadcast;
 
 use crate::errors::VectorStoreError;
+
+/// Identifies which transport completed first under [`TransportLifecycle::join`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstTransport {
+    Rest,
+    Grpc,
+}
+
+/// The result of awaiting both transports under one shutdown signal.
+///
+/// `first` records which transport completed first, so failure precedence
+/// follows completion order instead of argument or tuple position.
+#[derive(Debug)]
+pub struct ServingOutcome<ER, EG> {
+    /// Which transport completed first.
+    pub first: FirstTransport,
+    /// The REST transport's result.
+    pub rest: Result<(), ER>,
+    /// The gRPC transport's result.
+    pub grpc: Result<(), EG>,
+}
+
+impl<ER, EG> ServingOutcome<ER, EG> {
+    /// The first serving failure in completion order: the error of the
+    /// transport that completed first when it failed, otherwise the error of
+    /// the transport that completed second. `None` when both succeeded.
+    pub fn first_failure<E>(
+        self,
+        map_rest: impl FnOnce(ER) -> E,
+        map_grpc: impl FnOnce(EG) -> E,
+    ) -> Option<E> {
+        match self.first {
+            FirstTransport::Rest => match self.rest {
+                Err(error) => Some(map_rest(error)),
+                Ok(()) => self.grpc.err().map(map_grpc),
+            },
+            FirstTransport::Grpc => match self.grpc {
+                Err(error) => Some(map_grpc(error)),
+                Ok(()) => self.rest.err().map(map_rest),
+            },
+        }
+    }
+}
 
 /// Coordinates graceful shutdown across both transports.
 #[derive(Debug)]
@@ -42,25 +86,35 @@ impl TransportLifecycle {
     ///
     /// Whichever future completes first — successfully or with an error —
     /// initiates shutdown so the other transport drains, and both completion
-    /// paths are awaited before returning. Both results are returned so the
-    /// original serving error stays observable; an unexpected exit is never
-    /// reported as a successful shutdown.
+    /// paths are awaited before returning. The returned [`ServingOutcome`]
+    /// records which transport completed first, so the original triggering
+    /// failure stays identifiable even when the other transport fails later
+    /// during shutdown; an unexpected exit is never reported as a successful
+    /// shutdown.
     pub async fn join<ER, EG>(
         &self,
         rest: impl Future<Output = Result<(), ER>>,
         grpc: impl Future<Output = Result<(), EG>>,
-    ) -> (Result<(), ER>, Result<(), EG>) {
+    ) -> ServingOutcome<ER, EG> {
         tokio::pin!(rest, grpc);
         tokio::select! {
             rest_result = &mut rest => {
                 self.trigger();
                 let grpc_result = grpc.await;
-                (rest_result, grpc_result)
+                ServingOutcome {
+                    first: FirstTransport::Rest,
+                    rest: rest_result,
+                    grpc: grpc_result,
+                }
             }
             grpc_result = &mut grpc => {
                 self.trigger();
                 let rest_result = rest.await;
-                (rest_result, grpc_result)
+                ServingOutcome {
+                    first: FirstTransport::Grpc,
+                    rest: rest_result,
+                    grpc: grpc_result,
+                }
             }
         }
     }
@@ -72,19 +126,21 @@ impl Default for TransportLifecycle {
     }
 }
 
-/// Await backend cleanup exactly once and report the first failure.
+/// Await backend cleanup exactly once and report the first serving failure.
 ///
-/// Cleanup runs even when a server failed, so the owned backend is never
-/// leaked on the failure path. A serving error takes precedence over a close
-/// error; if serving completed cleanly, a close error is reported.
+/// `first_failure` is the serving failure in transport completion order (see
+/// [`ServingOutcome::first_failure`]); precedence is never inferred from
+/// argument position. Cleanup runs even when a server failed, so the owned
+/// backend is never leaked on the failure path. A serving failure takes
+/// precedence over a close error; if serving reported no failure, a close
+/// error is reported.
 pub async fn finish(
-    serving: (Result<(), VectorStoreError>, Result<(), VectorStoreError>),
+    first_failure: Option<VectorStoreError>,
     close: impl Future<Output = Result<(), VectorStoreError>>,
 ) -> Result<(), VectorStoreError> {
     let close_result = close.await;
-    match serving {
-        (Err(error), _) => Err(error),
-        (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => close_result,
+    match first_failure {
+        Some(error) => Err(error),
+        None => close_result,
     }
 }
