@@ -15,13 +15,14 @@ use axum::Router;
 use axum::routing::{get, post};
 use tracing::{error, info, warn};
 
-use code_memory_rs::api::{self, AppState};
+use code_memory_rs::application::ApplicationService;
 use code_memory_rs::config::{REQUIRED_EMBEDDING_DIMENSIONS, Settings};
 use code_memory_rs::contract::Distance;
 use code_memory_rs::embedding::OpenAiEmbeddingProvider;
 use code_memory_rs::errors::VectorStoreError;
 use code_memory_rs::factory::{create_backend, validate_qualification};
 use code_memory_rs::pg::PgStore;
+use code_memory_rs::transport::rest::handlers;
 
 #[tokio::main]
 async fn main() {
@@ -89,7 +90,7 @@ async fn run() -> Result<(), VectorStoreError> {
     );
     info!(model = %settings.embedding_model, "Embedding provider constructed");
 
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(ApplicationService::new(
         store.pool().clone(),
         created.backend.clone(),
         embeddings,
@@ -97,26 +98,26 @@ async fn run() -> Result<(), VectorStoreError> {
     ));
 
     let app = Router::new()
-        .route("/health/live", get(api::health_live))
-        .route("/health/ready", get(api::health_ready))
+        .route("/health/live", get(handlers::health_live))
+        .route("/health/ready", get(handlers::health_ready))
         .route(
             "/projects",
-            post(api::project_create).get(api::project_list),
+            post(handlers::project_create).get(handlers::project_list),
         )
-        .route("/projects/{project_id}", get(api::project_get))
+        .route("/projects/{project_id}", get(handlers::project_get))
         .route(
             "/projects/{project_id}/repositories",
-            post(api::repository_register).get(api::repository_list),
+            post(handlers::repository_register).get(handlers::repository_list),
         )
         .route(
             "/projects/{project_id}/repositories/{repository_id}",
-            get(api::repository_get),
+            get(handlers::repository_get),
         )
         .route(
             "/projects/{project_id}/repositories/{repository_id}/index",
-            post(api::repository_index),
+            post(handlers::repository_index),
         )
-        .route("/projects/{project_id}/search", post(api::code_search))
+        .route("/projects/{project_id}/search", post(handlers::code_search))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(settings.listen_addr())

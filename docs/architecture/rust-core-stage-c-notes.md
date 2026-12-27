@@ -25,6 +25,9 @@ parity.
 | `src/api.rs` | `services/mcp_server.py` | HTTP transport binding over the services. See §3. |
 | `src/main.rs` | `services/main.py`, `services/application.py` | Startup sequence and server lifecycle. See §4. |
 
+> Post-Stage-C update: `src/api.rs` was replaced by `src/transport/rest/` and the shared application
+> layer was extracted in P4a. See §9. The statements above remain accurate for Stage C itself.
+
 Supporting changes:
 
 - `Cargo.toml` adds the tokio `sync` feature, used by the indexer's batching semaphore.
@@ -184,10 +187,37 @@ What Stage C implements versus what is approved but not built:
 | --- | --- | --- |
 | REST/JSON surface | Implemented (Axum) | Implemented |
 | gRPC/Protobuf surface | Not implemented | PD-26 |
-| Shared application layer | Not implemented — handlers construct domain services directly | PD-27 |
+| Shared application layer | Not implemented in Stage C — handlers construct domain services directly; **landed by P4a** (§9) | PD-27 |
 | Synchronous indexing inside the request | Implemented | PD-28 evolves to durable async jobs |
 | Durable event streaming and replay | Not implemented | PD-28 |
 | Dashboard | Not implemented | PD-29 (Dioxus) |
 
 Approving PD-26 … PD-29 authorizes the **architecture** only. Each implementation stage remains
 separately gated.
+
+## 9. Post-Stage-C update: P4a shared application layer (PD-27)
+
+P4a extracted the shared application layer as a **behaviour-preserving refactor**. The full record
+is in [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§4.4 (implemented shape) and §15.2 (verification record); this section summarises what changed
+relative to the Stage C source described above.
+
+- **New modules.** `src/application/` (`commands.rs`, `queries.rs`, `results.rs`, `errors.rs`,
+  `service.rs`) and `src/transport/rest/` (`mod.rs`, `dto.rs`, `errors.rs`, `handlers.rs`).
+- **`src/api.rs` deleted.** Its handler logic is split: orchestration (indexing options, sync
+  service construction, search-limit default) moved into `ApplicationService`; wire concerns stayed
+  in thin REST handlers. `AppState` became `ApplicationService` behind an `Arc`.
+- **All ten HTTP endpoints** now route through `ApplicationService`; handlers parse, delegate, and
+  render, and construct no domain services themselves. The §3 endpoint mapping is unchanged.
+- **Error boundary.** `AppError`/`Category` moved to `application/errors.rs` (no Axum import);
+  `Category::http_status` and `IntoResponse for AppError` moved to `transport/rest/errors.rs`.
+  `src/apperror.rs` remains as a re-export shim, so the §4 mapping table above remains exact.
+- **Verification.** `cargo fmt --check`, `cargo check --all-targets`, and
+  `cargo clippy --all-targets -- -D warnings` are clean; 90 tests pass ungated (lib 50,
+  application 6, conformance 18, integration_qdrant 7, qualification 5); the gated `application`
+  suite passes 6/6. One gated `integration_pg` test
+  (`reconcile_classifies_backend_points_against_postgres`) fails on a pre-existing `MockBackend`
+  setup defect (no `ensure_collection` call) that predates P4a; it is recorded for follow-up, not
+  fixed here, because P4a is behaviour-preserving.
+- **Not changed.** Wire contracts, domain services, schema, migrations, Python source, dependencies,
+  and every owner-decision status. P4b–P4f remain unauthorized.

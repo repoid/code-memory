@@ -76,10 +76,10 @@ architecture is
 | Unsloth embedding provider (OpenAI-compatible, 1024 dims) | Implemented | `embeddings/unsloth.py`, `config/settings.py` |
 | Docker Compose stack (code-memory, postgres:19-alpine, redis:8-alpine, qdrant:latest, unsloth GPU) | Implemented | `compose.yaml` |
 | Rust Core domain services (registry, runs, chunks, sync, indexing, search, reconcile) | Implemented — Stage C | `services/code-memory-rs/src/` |
-| Rust Core HTTP/JSON surface (Axum, 8 route registrations / 10 method endpoints, health/live+ready) | Implemented — HTTP only | `services/code-memory-rs/src/api.rs`, `src/main.rs` |
+| Rust Core HTTP/JSON surface (Axum, 8 route registrations / 10 method endpoints, health/live+ready) | Implemented — HTTP only | `services/code-memory-rs/src/transport/rest/`, `src/main.rs` |
 | Rust Core gRPC surface (Tonic/Protobuf) | **Not implemented** — no `tonic`/`prost` dependency | `services/code-memory-rs/Cargo.toml` |
-| Rust Core shared application layer | **Not implemented** — handlers construct domain services directly | `services/code-memory-rs/src/api.rs` |
-| Rust Core durable async jobs and event streaming | **Not implemented** — indexing awaits inline | `services/code-memory-rs/src/api.rs:243-269` |
+| Rust Core shared application layer | **Implemented** — P4a; thin REST handlers over a transport-independent `ApplicationService` (PD-27) | `services/code-memory-rs/src/application/`, `src/transport/rest/` |
+| Rust Core durable async jobs and event streaming | **Not implemented** — indexing awaits inline | `services/code-memory-rs/src/application/service.rs` (`index_repository`) |
 | Rust Core reconciliation (non-destructive, backfill only) | Implemented — no deletes | `services/code-memory-rs/src/reconcile.rs` |
 | Dashboard (Dioxus UI + Rust BFF) | **Not implemented** — `services/dashboard` absent | §5.2, PD-29 |
 
@@ -250,7 +250,8 @@ runs alongside it (multi-Core orchestration, §5.10).
 **Interface (PD-26, approved).** The Rust Core exposes **two first-class interfaces** over one
 application contract:
 
-- **REST/JSON over Axum** — implemented. Handlers in `src/api.rs`, 8 route registrations covering 10
+- **REST/JSON over Axum** — implemented. Handlers in `src/transport/rest/handlers.rs`, 8 route
+  registrations covering 10
   method endpoints, `/health/live` and
   `/health/ready`. JSON payloads, structured error responses, HTTP status mapping documented in
   [application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md) §7.3.
@@ -260,8 +261,9 @@ application contract:
 
 Both interfaces invoke the **same application layer** (PD-27), which sits above the domain services in
 `src/registry.rs`, `src/runs.rs`, `src/chunks.rs`, `src/sync.rs`, `src/indexing.rs`, `src/search.rs`,
-and `src/reconcile.rs`. Today those handlers construct domain services directly; extracting the shared
-application layer is a **future refactor**, not current fact.
+and `src/reconcile.rs`. The shared application layer now exists (P4a): `src/application/service.rs`
+owns the use cases and the REST handlers are thin adapters over it. The gRPC adapter (P4c) will
+invoke the same `ApplicationService` once implemented.
 
 The MCP tool surface remains in the Python Core; the Rust Core is invisible to MCP clients. Parity is
 behavioural (PD-14), enforced through shared conformance fixtures, not transport-level equivalence.
@@ -844,11 +846,13 @@ architecture may proceed without Stage 0. P2 (semantic chunking) is independent 
 re-embedding. P4b and P4c are independent of each other once P4a lands and may proceed in parallel.
 
 **Phase status.** P4 is **partially implemented**: the Rust Core exists with domain services and a
-REST/JSON surface (Stage C). P4a–P4f are **not started**. P1 is **not started** (`services/dashboard`
-absent). Approving PD-26…PD-29 authorizes the architecture only; each phase still requires its own
-implementation authorization. Approving PD-28 authorizes the job model but does not by itself authorize
-the job/event schema migration, which requires separate authorization under ADR-006. PD-6 remains
-**Deferred**.
+REST/JSON surface (Stage C), and **P4a (shared application layer extraction) is implemented** —
+handlers are thin REST adapters over a transport-independent `ApplicationService` (PD-27; see
+`rust-core-stage-c-notes.md` §9 and the architecture doc §4.4). P4b–P4f are **not started**. P1 is
+**not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
+only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
+job model but does not by itself authorize the job/event schema migration, which requires separate
+authorization under ADR-006. PD-6 remains **Deferred**.
 
 ---
 

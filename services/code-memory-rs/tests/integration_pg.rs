@@ -19,7 +19,7 @@ use code_memory_rs::registry::{
 };
 use code_memory_rs::runs::IndexingRunService;
 use code_memory_rs::search::resolve_branch_ids;
-use common::MockBackend;
+use common::{MockBackend, StubEmbeddings};
 
 fn database_url() -> Option<String> {
     std::env::var("CODE_MEMORY_TEST_DATABASE_URL")
@@ -281,45 +281,6 @@ async fn branch_resolution_scopes_a_query() {
     assert_eq!(unknown.code, "search_scope_error");
 
     teardown(&fixture).await;
-}
-
-/// Deterministic embedding stub so the reconciler needs no embedding server.
-struct StubEmbeddings;
-
-#[async_trait::async_trait]
-impl code_memory_rs::embedding::EmbeddingProvider for StubEmbeddings {
-    fn model(&self) -> &str {
-        "stub"
-    }
-
-    fn dimensions(&self) -> usize {
-        3
-    }
-
-    async fn embed(
-        &self,
-        texts: &[String],
-    ) -> Result<code_memory_rs::embedding::EmbeddingResult, code_memory_rs::apperror::AppError>
-    {
-        Ok(code_memory_rs::embedding::EmbeddingResult {
-            vectors: texts.iter().map(|_| vec![0.0, 0.0, 1.0]).collect(),
-            model: "stub".to_string(),
-            dimensions: 3,
-            token_usage: None,
-            metadata: serde_json::Map::new(),
-        })
-    }
-
-    async fn check(
-        &self,
-    ) -> Result<code_memory_rs::embedding::EmbeddingCheck, code_memory_rs::apperror::AppError> {
-        Ok(code_memory_rs::embedding::EmbeddingCheck {
-            models_available: true,
-            model_count: 1,
-        })
-    }
-
-    async fn close(&self) {}
 }
 
 fn chunk(ordinal: i32, file_path: &str, content: &str) -> ChunkInput {

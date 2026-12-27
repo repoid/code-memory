@@ -790,6 +790,45 @@ pub async fn contract_conformance(
     Ok(())
 }
 
+/// Deterministic embedding stub so tests need no embedding server.
+pub struct StubEmbeddings;
+
+#[async_trait]
+impl code_memory_rs::embedding::EmbeddingProvider for StubEmbeddings {
+    fn model(&self) -> &str {
+        "stub"
+    }
+
+    fn dimensions(&self) -> usize {
+        CONFORMANCE_DIMENSIONS
+    }
+
+    async fn embed(
+        &self,
+        texts: &[String],
+    ) -> Result<code_memory_rs::embedding::EmbeddingResult, code_memory_rs::apperror::AppError>
+    {
+        Ok(code_memory_rs::embedding::EmbeddingResult {
+            vectors: texts.iter().map(|_| vec![0.0, 0.0, 1.0]).collect(),
+            model: "stub".to_string(),
+            dimensions: CONFORMANCE_DIMENSIONS,
+            token_usage: None,
+            metadata: serde_json::Map::new(),
+        })
+    }
+
+    async fn check(
+        &self,
+    ) -> Result<code_memory_rs::embedding::EmbeddingCheck, code_memory_rs::apperror::AppError> {
+        Ok(code_memory_rs::embedding::EmbeddingCheck {
+            models_available: true,
+            model_count: 1,
+        })
+    }
+
+    async fn close(&self) {}
+}
+
 /// Acknowledged upserts and deletes must become visible in both directions.
 ///
 /// Mirrors the two semantics mandated by the execution-path plan §4.6: a write

@@ -235,13 +235,14 @@ domain/      # existing services: registry, runs, chunks, sync, indexing, search
 
 ### 4.2 Leakage rule
 
-Transport types stop at the adapter boundary. Concretely, today's `api.rs` handler signatures accept
-`State<Arc<AppState>>`, `Path<String>`, and `AxumJson<T>` and return `Response`. Under PD-27 those
-types must be confined to `transport/rest/`, and the application layer must accept and return only
-application types.
+Transport types stop at the adapter boundary. Concretely, the pre-P4a `api.rs` handler signatures
+accepted `State<Arc<AppState>>`, `Path<String>`, and `AxumJson<T>` and returned `Response`. Under
+PD-27 those types are confined to `transport/rest/`, and the application layer accepts and returns
+only application types.
 
-This is a **future refactor**, not a current fact. `api.rs` today is a transport binding that calls
-domain services directly; there is no separate application façade yet (§11.3).
+**P4a has landed this refactor** — see §4.4 for the implemented shape. `src/api.rs` is deleted, Axum
+types exist only in `src/transport/rest/`, and the application layer accepts and returns only
+application types.
 
 ### 4.3 Shared semantics
 
@@ -251,6 +252,69 @@ Both transports must share:
 - cancellation semantics (§8.5);
 - error semantics and the application error taxonomy (§7.3);
 - the same application event definitions (§6.1).
+
+### 4.4 Implemented shape (P4a)
+
+P4a landed the extraction as a **behaviour-preserving refactor**. The actual module layout in
+`services/code-memory-rs` is:
+
+```text
+application/
+  mod.rs       # module registration
+  commands.rs  # CreateProject, RegisterRepository, IndexRepository
+  queries.rs   # SearchCode
+  results.rs   # ReadinessReport, DependencyCheck
+  errors.rs    # AppError + Category taxonomy — no axum import
+  service.rs   # ApplicationService: the single composition boundary
+transport/
+  mod.rs
+  rest/
+    mod.rs      # router construction
+    dto.rs      # wire DTOs
+    errors.rs   # Category::http_status + IntoResponse for AppError
+    handlers.rs # thin handlers: parse, delegate, render
+```
+
+Deliberate deviations from the §4.1 target shape:
+
+- **Flat modules instead of subdirectories.** `commands.rs`, `queries.rs`, `results.rs`, and
+  `errors.rs` are single files; the current surface (3 commands, 1 query, 2 result types) does not
+  justify directory nesting. Split further when a later stage adds types.
+- **No `events/` yet.** Application event definitions arrive with P4e (PD-28); empty placeholders
+  would be noise.
+- **No `domain/` regrouping.** The domain services stay at the crate root (`registry.rs`, `runs.rs`,
+  `chunks.rs`, `sync.rs`, `indexing.rs`, `search.rs`, `reconcile.rs`). Moving them under `domain/`
+  would churn every import without changing behaviour, so it is deferred to a stage that touches them
+  anyway.
+
+Migrated use cases — all ten REST endpoints now route through `ApplicationService`:
+
+| Endpoint | Use case | Transport-local logic |
+| --- | --- | --- |
+| `GET /health/live` | static `{"status":"ok"}` | none |
+| `GET /health/ready` | `readiness()` → `ReadinessReport` | projects the report onto the wire JSON |
+| `POST /projects` | `create_project(CreateProject)` | none |
+| `GET /projects` | `list_projects()` | none |
+| `GET /projects/{project_id}` | `get_project(Uuid)` | UUID path parsing |
+| `POST /projects/{project_id}/repositories` | `register_repository(RegisterRepository)` | UUID path parsing |
+| `GET /projects/{project_id}/repositories` | `list_repositories(Uuid)` | UUID path parsing |
+| `GET /projects/{project_id}/repositories/{repository_id}` | `get_repository(..)` | UUID path parsing |
+| `POST /projects/{project_id}/repositories/{repository_id}/index` | `index_repository(IndexRepository)` | UUID path parsing |
+| `POST /projects/{project_id}/search` | `search_code(SearchCode)` | UUID path parsing |
+
+Orchestration that previously lived in handlers moved into the application layer: `IndexingOptions`
+construction (collection, workspace root, chunk/file limits, batch size, worker count),
+`SyncService` construction, and the search-limit default. UUID path parsing stays in the REST
+adapter because it is a wire-format concern; a failed parse returns the same `422` body as before.
+
+Error-boundary separation: `AppError` and `Category` live in `application/errors.rs` with **no Axum
+import**. `Category::http_status` and `impl IntoResponse for AppError` live in
+`transport/rest/errors.rs`. `src/apperror.rs` remains as a re-export shim so existing internal
+imports and tests keep working. The status mapping and error body shape are unchanged — the Stage C
+notes §4 table remains exact.
+
+`src/api.rs` is deleted. `AppState` is replaced by `ApplicationService`, kept behind an `Arc` as the
+Axum state. Wire output is identical for every endpoint; the verification record is §15.2.
 
 ---
 
@@ -577,10 +641,11 @@ vectors). Implementation status stays **not implemented** until built.
 
 ### 8.1 Current baseline (accurate)
 
-The current Rust HTTP indexing handler **awaits the complete indexing operation**.
-`repository_index` in `services/code-memory-rs/src/api.rs` builds `IndexingOptions`, constructs a
-`RepositoryIndexer`, and `.await`s `index(...)` before responding. There is no job queue, no worker,
-no event stream, and no replay.
+The current Rust HTTP indexing handler **awaits the complete indexing operation**. The
+`repository_index` REST handler delegates to `ApplicationService::index_repository`
+(`services/code-memory-rs/src/application/service.rs`, extracted from the former `api.rs` by P4a),
+which builds `IndexingOptions`, constructs a `RepositoryIndexer`, and `.await`s `index(...)` before
+responding. There is no job queue, no worker, no event stream, and no replay.
 
 The architecture target is to evolve indexing toward durable asynchronous jobs and event
 subscriptions. **This is not yet implemented** and is not implemented by this task.
@@ -838,6 +903,12 @@ Dashboard contract, not a second UI framework inside the Dashboard.
 Verified against source at `cbd9dc0`. Statements below describe the repository as it is, not as
 planned.
 
+> **Partly superseded by P4a.** This baseline is pinned to `cbd9dc0` and is kept as a historical
+> record. The rows about `api.rs` and the shared application façade describe the **pre-P4a** state:
+> `src/api.rs` has since been deleted and the façade now exists (`application/`, `transport/rest/` —
+> see §4.4). All other rows — gRPC not implemented, synchronous indexing, no durable events,
+> Dashboard absent, Incremental Stage 0 deferred — remain accurate.
+
 | Statement | Verified? | Evidence |
 | --- | --- | --- |
 | `services/code-memory-rs` exists | Yes | 21 modules in `src/`, 5 test targets |
@@ -1049,17 +1120,20 @@ owner authorization.
 ### 14.1 Already implemented
 
 - Rust Core Stage C (registry, runs, chunks, sync, indexing, search, reconcile).
+- Shared application layer and thin REST transport (P4a, PD-27) — see §4.4.
 - Rust vector-backend contract and Qdrant adapter.
 - Existing Axum HTTP/JSON surface.
 - Existing Python Core and MCP interface.
 
 ### 14.2 Next architecture prerequisites
 
-- Explicit Rust application/use-case façade (PD-27).
-- REST/OpenAPI contract specification.
-- Protobuf/gRPC contract specification.
-- Shared application error and event definitions.
-- Cross-transport conformance fixtures.
+The explicit Rust application/use-case façade (PD-27) is **no longer a prerequisite**: P4a
+implemented it (§4.4). Remaining:
+
+- REST/OpenAPI contract hardening (P4b).
+- Protobuf/gRPC contract specification (P4c).
+- Shared application event definitions (P4e); the application error taxonomy half landed with P4a.
+- Cross-transport conformance fixtures (P4d).
 - Service authentication design (§9.3 — open).
 - Dashboard architecture and Dioxus Fullstack integration.
 - Durable job/event/replay design (§6).
@@ -1079,6 +1153,8 @@ owner authorization.
 | 9 | Performance, load, resilience, and operational verification | 6, 7, 8 | No |
 
 Stages 2 and 3 are independent of each other once stage 1 lands, and may proceed in parallel.
+Stage 1's application-layer extraction has landed (P4a, §4.4); its conformance boundary lands with
+stage 4 (P4d).
 
 **Incremental Stage 0 is not a prerequisite for any stage above.** Only active-snapshot selection and
 Stage 0 reconciliation/activation require the Stage 0 migration. The shared application layer,
@@ -1134,6 +1210,32 @@ Verified against `611c3a6e9cb22aac6f7e15bf5e0e599414582b3f`:
 - PD-6 remains **Deferred**; no owner-decision status changed; MBR-01…MBR-11 remain Proposed.
 - Documentation-only: no Rust, Python, Dashboard source, dependency manifest, schema, migration,
   container, configuration, or runtime behaviour changed.
+
+### 15.2 P4a verification record (shared application layer)
+
+Verified against the P4a working tree on top of `e0cd4e0`:
+
+- `cargo fmt --check`, `cargo check --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+  are all clean.
+- Ungated `cargo test`: **90 passed, 0 failed** (lib 50, application 6, conformance 18,
+  integration_qdrant 7, qualification 5). The 4 `integration_pg` tests early-return without
+  `CODE_MEMORY_TEST_DATABASE_URL` and are reported as passing. The lib count includes 2 new inline
+  transport tests pinning the error status/body contract and the readiness wire projection.
+- Gated run (`CODE_MEMORY_TEST_DATABASE_URL` set against the test-forwarded PostgreSQL):
+  `application` **6/6 passed**. `integration_pg` **3/4 passed**;
+  `reconcile_classifies_backend_points_against_postgres` fails with
+  `vector_store_error: Unknown collection "code_chunks"`. This is a **pre-existing defect, not a
+  P4a regression**: the baseline test is byte-identical at `e0cd4e0` (verified via `git show`),
+  P4a only changed its harness import, and `reconcile.rs`, `sync.rs`, and `MockBackend` are
+  untouched. Root cause: the test builds a `MockBackend` without calling `ensure_collection`, so the
+  reconciler's backend scroll correctly reports the unknown collection. Fixing it is outside P4a's
+  behaviour-preserving scope and is recorded for a follow-up.
+- Wire-contract evidence: the REST tests drive a real `axum::serve` router over TCP and assert
+  status codes, the `{"status","error_code","message"}` error body, and the readiness projection;
+  UUID-parse `422` behaviour is preserved.
+- No schema, migration, Python, Dashboard, container, configuration, dependency-manifest, or runtime
+  behaviour change. No owner-decision status changed: PD-27's architecture approval is unchanged and
+  P4b–P4f remain unauthorized.
 
 ---
 
