@@ -18,6 +18,21 @@ infra, or owner-decision status changed. The corrections are recorded in §9; th
 design lives in §2 (state machine §2.5, claim protocol §2.7, attempt/retry/recovery §2.8,
 sequences/retention §2.11/§2.13, transactions §2.14, fencing §2.20, sync compatibility
 §2.21) and §4 (schema §4.1, deployment ordering §4.4–§4.5).
+**Revision 3:** 2026-12-27 — documentation-only fencing and event-contract correction
+after review of `79dac48` (`docs: harden P4e durable jobs design`). Closes the remaining
+fencing ambiguities: (1) the PostgreSQL chunk-write fencing mechanism is now an explicit
+`SELECT … FOR UPDATE` fenced transaction — an unlocked SELECT is **not** a fencing
+operation (§2.20, §2.14, §4.3); (2) the lease-expiration policy is chosen as **strict
+expiry** with `clock_timestamp()` validity predicates, replacing the ambiguous
+"valid-until-reclaimed" reading (§2.5, §2.7, §2.8.1/§2.8.3/§2.8.5/§2.8.6); (3) the Qdrant
+side-effect boundary is specified — in-flight batch bound, persistence/upsert/cleanup
+ordering, and the post-cleanup stale-upsert residual risk (§2.8.7, §2.20); (4) the event
+`schema_version` compatibility contract is made precise — no minor version, additive
+optional fields keep the version, removals/reinterpretations bump it (§2.3). Baseline
+re-verified at revision time: git `main` @ `79dac48`, clean working tree,
+`HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
+owner-decision status changed; OD-8, OD-9, and the incremental-indexing §7.6 deletion rule
+are unchanged. The findings are recorded in §9 (Revision 3 subsection).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -263,13 +278,26 @@ secrets, or source-file content (architecture §6.1).
    above. New event names may be added in later revisions, but an existing name's meaning
    never changes. Producers may only emit catalog names; a consumer must not assume any
    name outside the catalog it understands.
-2. **Versioned, additive-only payloads.** `schema_version` covers envelope + payload
-   together and starts at 1. Payload *additions* (new optional fields) bump the minor
-   interpretation but keep `schema_version` semantics backward-compatible for readers;
-   any *removal or reinterpretation* of an existing field requires a `schema_version`
-   bump and a documented migration note. Readers MUST skip (not fail on) events whose
-   `schema_version` or `event_type` they do not understand — forward compatibility is a
-   hard requirement because P4f subscribers outlive individual server revisions.
+2. **Versioned, additive-only payloads — exact compatibility contract (clarified in
+   Revision 3).** `schema_version` covers envelope + payload together, is a **single
+   integer** starting at 1, and has **no minor component** — a separate minor version is
+   *intentionally absent*: one integer plus the additive-only rule below is sufficient at
+   current scale, and a minor version would make per-field presence guarantees ambiguous
+   and grow the contract surface without benefit. The contract, stated precisely:
+   - **Additive optional fields do NOT change `schema_version`.** Adding a new optional
+     envelope or payload field is backward-compatible by construction: a reader that does
+     not recognize the field ignores it and behaves identically. Readers **MUST** ignore
+     unrecognized optional fields rather than reject the event.
+   - **Removal, renaming, or reinterpretation of an existing field REQUIRES a
+     `schema_version` bump** (plus a documented migration note). A reader that receives a
+     `schema_version` higher than the one it implements **MUST skip the event** (not fail),
+     because it cannot know the contract of a field that was removed or redefined.
+   - **Unknown `event_type` values are skipped, never failed on** — the same
+     forward-compatibility requirement, since P4f subscribers outlive individual server
+     revisions. Producers only emit catalog names (rule 1); consumers treat any name they
+     do not implement as ignorable.
+   - The version is **transport-independent**: no HTTP/gRPC/Redis-specific versioning, and
+     no version field is added beyond `schema_version` (constraint §3.8).
 3. **Required vs optional envelope fields.** Required: `event_type`, `schema_version`,
    `job_id`, `sequence`, `occurred_at`, `attempt`. Optional: `progress`, `traceparent`.
    A consumer may rely on required fields being present and correctly typed in every
@@ -355,18 +383,27 @@ the one-active-run uniqueness and the client-visible job identity across retries
 **Invariants (each enforced by a conditional UPDATE, never by read-then-write):**
 
 1. Every transition is a single fenced conditional UPDATE — `UPDATE ... WHERE id = $job
-   AND status = $expected AND (worker_id = $w AND lease_epoch = $e)` for worker-driven
-   transitions — so a stale or duplicate actor matches zero rows and emits nothing
-   (§2.8.3, §2.14). The current `transition()` in `src/runs.rs` is read-then-
-   unconditional-UPDATE; P4e replaces that pattern in the job paths.
+   AND status = $expected AND worker_id = $w AND lease_epoch = $e AND lease_expires_at >
+   clock_timestamp()` for worker-driven transitions — so a stale or duplicate actor matches
+   zero rows and emits nothing (§2.8.3, §2.14). The `lease_expires_at > clock_timestamp()`
+   predicate is the **strict-expiry fence** chosen in Revision 3: a worker whose lease has
+   expired matches zero rows *even if the sweeper has not yet run*, so it can neither renew
+   its lease, re-queue, nor commit a terminal state after losing ownership. `clock_timestamp()`
+   (real time at statement execution) is used rather than `now()` (the transaction-start
+   timestamp) so a transaction that begins while the lease is still valid and commits after
+   it expires cannot extend validity with a stale timestamp (§2.8.1). The current
+   `transition()` in `src/runs.rs` is read-then-unconditional-UPDATE; P4e replaces that
+   pattern in the job paths. **PostgreSQL chunk writes are not transitions** — they write a
+   second table and are fenced by the separate `SELECT … FOR UPDATE` mechanism of §2.20/§4.3,
+   not by this conditional UPDATE; an unlocked SELECT is never a fence.
 2. **Only the claim increments `attempt`.** Re-queue (`running → pending`) and recovery
    never increment it (§2.8.2). `max_attempts` is therefore an upper bound on the number
    of *claims*, checked at the two decision points that would otherwise exceed it: the
    retryable-failure re-queue and the terminal-failure decision.
 3. A stale worker cannot re-queue its own attempt: the re-queue UPDATE is fenced on
-   `(worker_id, lease_epoch)` and, for the worker-driven path, on `status = 'running'`
-   with the current epoch; once the lease is stolen or expired, the stale worker's fence
-   fails and it can only observe, never write.
+   `(worker_id, lease_epoch)`, `status = 'running'`, **and** `lease_expires_at >
+   clock_timestamp()` (invariant 1); once the lease is stolen or expired, the stale
+   worker's fence fails and it can only observe, never write.
 4. `uq_indexing_runs_active` (partial unique on `(repository_id, branch_id)` where
    status in `('pending','running')`) is **not modified** and keeps its guarantee across
    retries: `running → pending` moves the row between two statuses that are *both inside*
@@ -399,8 +436,8 @@ the one-active-run uniqueness and the client-visible job identity across retries
   ```sql
   UPDATE indexing_runs
      SET status='running', worker_id=$w, lease_epoch=lease_epoch+1,
-         leased_at=now(), lease_expires_at=now()+$lease,
-         last_heartbeat_at=now(), next_attempt_at=NULL,
+         leased_at=clock_timestamp(), lease_expires_at=clock_timestamp()+$lease,
+         last_heartbeat_at=clock_timestamp(), next_attempt_at=NULL,
          attempt=attempt+1, started_at=COALESCE(started_at, now())
     WHERE id = (
       SELECT id FROM indexing_runs
@@ -412,8 +449,23 @@ the one-active-run uniqueness and the client-visible job identity across retries
   RETURNING *;
   ```
 
-  followed by the `JobStarted` event insert **in the same transaction** (§2.14). Three
-  properties of this statement are load-bearing and were corrected in Revision 2:
+  followed by the `JobStarted` event insert **in the same transaction** (§2.14). Four
+  properties of this statement are load-bearing — the first corrected in Revision 3, the
+  rest in Revision 2:
+
+  - **Lease time uses `clock_timestamp()`, not `now()` (Revision 3).** Every *lease*
+    column (`leased_at`, `lease_expires_at`, `last_heartbeat_at`) is computed with
+    `clock_timestamp()`, the real time at statement execution. `now()` freezes to the
+    transaction-start timestamp for the whole transaction: a claim transaction that
+    begins while a *previous* lease is still valid and commits after it expired would
+    compute an expiry timestamp that under-counts elapsed wall time, and — more
+    importantly — every *validity check* of the form `lease_expires_at > now()` (§2.8.1,
+    §2.8.3, §2.8.6) would accept a transaction that started before expiry and commits
+    after it. All lease-validity comparisons in P4e therefore use `clock_timestamp()` on
+    both sides. Deliberately **not** changed: the `next_attempt_at` eligibility predicate
+    and `started_at` above keep `now()`, because they are scheduling/observability values,
+    not lease-validity decisions — eligibility is checked once inside a `FOR UPDATE SKIP
+    LOCKED` claim and cannot be extended by a stale timestamp in any harmful way.
 
   - **Backoff predicate.** Eligibility is gated on `next_attempt_at` (§2.8.7), *not* on
     lease columns. The earlier draft reused `lease_expires_at < now()` as the
@@ -439,20 +491,47 @@ the one-active-run uniqueness and the client-visible job identity across retries
 
 Revision 2 rewrites this section to remove an attempt-counting double-increment, to make
 the retry/recovery behavior exhaustive and mutually exclusive, and to point at the
-fencing analysis. Sub-parts are labeled 2.8.1–2.8.7.
+fencing analysis. Revision 3 tightens the lease-expiration semantics (§2.8.1), the
+reclaim/validity predicates (§2.8.3, §2.8.6), and the epoch-vs-expiry distinction
+(§2.8.5). Sub-parts are labeled 2.8.1–2.8.7.
 
 #### 2.8.1 Lease and heartbeat
 
-- **Lease.** On claim, `lease_expires_at = now() + CORE_JOB_LEASE_SECONDS` (recommended
-  default 120s; **open**, §5.5). `leased_at` and `last_heartbeat_at` are set at claim.
+- **Lease.** On claim, `lease_expires_at = clock_timestamp() + CORE_JOB_LEASE_SECONDS`
+  (recommended default 120s; **open**, §5.5). `leased_at` and `last_heartbeat_at` are set
+  at claim. Both timestamps use `clock_timestamp()` (real time), not `now()`
+  (transaction-start time) — see §2.7 for why this matters.
+- **Strict-expiry policy (chosen in Revision 3).** A lease is valid if and only if
+  `lease_expires_at > clock_timestamp()` at the instant the statement executes. Ownership
+  is therefore void the moment `lease_expires_at` passes, **independent of whether the
+  sweeper has run**. Concretely:
+  - An expired lease **cannot be renewed by its former owner**: the renewal/progress/
+    heartbeat UPDATE carries `AND lease_expires_at > clock_timestamp()` (§2.8.3) and
+    matches zero rows once the lease has expired, so the former worker stops rather than
+    reviving its own lease.
+  - Progress, heartbeat, terminal, and retry transitions are all rejected for an expired
+    lease by the same predicate — expiry is a *write fence*, not merely a recovery hint.
+  - The **sweeper reclaims** expired leases per §2.8.6 (re-queue or terminal `failed`),
+    but reclamation is the *only* path back to `pending`; the former owner can never
+    regain ownership, even if the sweeper is delayed, because every write it attempts
+    fails the validity predicate.
+  - **Rejected alternative:** *reclaimer-based expiry* — lease stays "valid" until the
+    sweeper reclaims it, so a stale worker may keep writing between expiry and sweep.
+    That policy grants writes by default and makes correctness depend on sweeper liveness;
+    it is rejected. Under strict expiry, correctness depends only on the lease timestamp
+    and the sweeper affects *latency of recovery*, not *safety*.
 - **Heartbeat.** Every `CORE_JOB_HEARTBEAT_SECONDS` (recommended 30s) the worker extends
   the lease **and** commits any accumulated progress in one fenced transaction; a progress
   update doubles as a heartbeat, so an active worker need not do two writes. The heartbeat
-  UPDATE is fenced on `(job_id, worker_id, lease_epoch)` (§2.8.5); a zero-row match means
-  the lease was lost and the worker stops.
+  UPDATE is fenced on `(job_id, worker_id, lease_epoch, status='running')` **and** on
+  `lease_expires_at > clock_timestamp()` (§2.8.3, §2.8.5); a zero-row match means the lease
+  was lost — whether stolen or expired — and the worker stops. Heartbeats and chunk-write
+  transactions are distinct operations: a chunk-write transaction does **not** renew the
+  lease (§2.20); renewal stays a separate periodic fenced UPDATE.
 - **Lease expiry is the recovery trigger, not the failure trigger.** A worker that is
   merely slow (not dead) keeps heartbeating and is never reclaimed. Only a *missed
-  heartbeat past `lease_expires_at`* makes the row recoverable (§2.8.6).
+  heartbeat past `lease_expires_at`* makes the row recoverable (§2.8.6) — and at that
+  instant the worker's own writes are already fenced out (§2.8.3), before any sweep occurs.
 
 #### 2.8.2 Attempt-counting contract (corrected)
 
@@ -521,10 +600,18 @@ competing `JobAttemptFailed`. Only the sweeper's `JobRecovered` is recorded.
 
 **Fencing mechanics** (why a stale worker is silent): every worker write — progress,
 heartbeat, terminal, re-queue — carries `WHERE id=$job AND worker_id=$w AND
-lease_epoch=$e AND status='running'`. A zero-row match is treated as *fatal for that
-attempt*: the worker emits nothing further and returns; the job is either already
-re-leased or awaiting recovery. See §2.20 for the full fencing analysis including the
-Qdrant boundary.
+lease_epoch=$e AND status='running' AND lease_expires_at > clock_timestamp()` (Revision
+3: the validity predicate makes *expiry* a fence, not just a generation change). A
+zero-row match is treated as *fatal for that attempt*: the worker emits nothing further
+and returns; the job is either already re-leased or awaiting recovery. Note what the two
+predicates fence independently: `worker_id`/`lease_epoch` fence the **generation** (who
+owns this lease), `lease_expires_at > clock_timestamp()` fences the **clock** (whether the
+generation is still within its validity window); a write needs both (§2.8.5). The
+sweeper's reclaim UPDATE is predicated on the complement —
+`status='running' AND lease_expires_at <= clock_timestamp()` (§2.8.6) — and never on
+`worker_id`, because the dead worker cannot predicate for itself; clearing the lease
+columns and status in the same UPDATE is what prevents double-reclaim. See §2.20 for the
+full fencing analysis including the chunk-write and Qdrant boundaries.
 
 #### 2.8.4 Event-ownership rules
 
@@ -549,20 +636,39 @@ generation. A worker holds `(worker_id, lease_epoch)` for exactly one generation
 write bearing an older epoch is stale. The epoch is *not* written into event payloads or
 into the vector store (§2.20) — it is a database-side fencing token only.
 
+**Generation fencing vs expiry fencing (clarified in Revision 3).** `lease_epoch` fences
+*generations*: it detects that ownership moved to another lease generation (a new claim).
+It does **not** detect that the current generation's *time window* has lapsed — a worker
+holding the latest epoch whose lease simply expired un-renewed would still pass an
+epoch-only check until the next claim bumped the counter. That gap is closed by the
+separate validity predicate `lease_expires_at > clock_timestamp()` carried on every
+worker write (§2.8.1, §2.8.3). Both are required: the epoch alone misses un-reclaimed
+expiry; the timestamp alone would not distinguish "my lease, still valid" from "my old
+lease, superseded by a new claim with a fresh window." Together they fence both failure
+modes, and the epoch's monotonicity additionally guarantees the sweeper's reclaim and a
+concurrent new claim cannot both succeed on the same generation.
+
 #### 2.8.6 Recovery triggers
 
-1. **Startup sweep** — at process boot, every `running` row whose `lease_expires_at` is in
-   the past is reclaimed per §2.8.3 cases 5/6 (re-queue with `JobRecovered`, or terminal
-   `failed` with `JobFailed` if no attempts remain). This catches work orphaned by a
-   process restart.
+1. **Startup sweep** — at process boot, every `running` row whose
+   `lease_expires_at <= clock_timestamp()` is reclaimed per §2.8.3 cases 5/6 (re-queue
+   with `JobRecovered`, or terminal `failed` with `JobFailed` if no attempts remain). This
+   catches work orphaned by a process restart.
 2. **Periodic sweeper** — a low-frequency Tokio task (recommended every 30s; **open**,
    §5.5) re-checks `running` rows with expired leases while the process runs. This catches
    a worker *task* that died (panic, cancellation) without the process exiting, and a
    worker whose heartbeat stopped but whose process lives.
 
-Both triggers use the same fenced reclaim UPDATE, so they cannot double-recover a row:
-the first reclaim clears the lease columns and changes `status`, so a second sweep sees no
-matching `running`+expired-lease row.
+Both triggers use the same fenced reclaim UPDATE —
+`UPDATE ... SET status=..., lease columns cleared, next_attempt_at set WHERE id=$job AND
+status='running' AND lease_expires_at <= clock_timestamp()` (Revision 3: `clock_timestamp()`,
+not `now()`; predicate on expiry only, never on `worker_id`/`lease_epoch`, since the dead
+worker cannot predicate for itself) — so they cannot double-recover a row: the first
+reclaim clears the lease columns and changes `status`, so a second sweep sees no matching
+`running`+expired-lease row. Under the strict-expiry policy (§2.8.1) the sweeper's role is
+**recovery latency, not safety**: the moment a lease expires, the former worker's writes
+are already fenced out by its own validity predicate, so a delayed sweep cannot let a
+stale worker act — it can only delay the row's return to `pending`/terminal state.
 
 #### 2.8.7 Retry policy, backoff, and re-execution safety
 
@@ -595,9 +701,30 @@ matching `running`+expired-lease row.
   This is safe because a run's chunks are wholly owned by that `run_id`; deleting and
   re-inserting them under the same run never touches another run's data. The
   PostgreSQL-first write order is preserved, so a crash between chunk-commit and
-  vector-sync still leaves committed rows for reconciliation (§2.16). Residual orphan
-  Qdrant points (if a crash lands between row-delete and point-delete) are §7.6-true
-  orphans handled by the future reconciliation stage, not by P4e (§2.20).
+  vector-sync still leaves committed rows for reconciliation (§2.16).
+
+- **Qdrant boundary of cleanup and re-execution (specified in Revision 3).** The reclaim
+  cleanup deletes Qdrant points by resolving point ids from the PostgreSQL-recorded
+  `code_chunks.id` rows *before* deleting those rows — never by scanning Qdrant — so
+  cleanup can only ever touch points this run actually recorded. Two residual windows
+  remain and are **acknowledged, not closed**:
+  1. **In-flight stale upsert.** A reclaimed attempt's worker may have a batch mid-flight
+     (embed or Qdrant upsert in progress) when the lease expires. No transactional
+     fencing is possible between the PostgreSQL lease check and the Qdrant upsert (they
+     are different systems; §2.20). Such an upsert may therefore complete *after* cleanup
+     has deleted the run's points, recreating an orphan point. The in-flight window is
+     bounded per worker task by the existing per-batch semaphore (§2.7): with the
+     recommended default of 1 in-flight batch per worker, at most one stale upsert per
+     reclaimed attempt can land late (generally: batch concurrency × `CORE_INDEXING_WORKERS`).
+     An **optional** pre-upsert lease re-check narrows this window but does not close it,
+     and correctness does **not** depend on it.
+  2. **Crash between row-delete and point-delete.** Leaves recorded points undeleted.
+  In both cases the residual point is a §7.6-true orphan — its id is not in the run's
+  expected chunk set, it has no `code_chunks` row, and its payload scope matches the run —
+  handled by the future reconciliation stage, not by P4e (§2.20). P4e does **not** claim
+  complete Qdrant fencing; the guarantee is: cleanup is precise (id-resolved from
+  PostgreSQL), late writes are bounded (semaphore), and residuals are identifiable and
+  reconcilable.
 
 ### 2.9 Cancellation (§2 topic 9)
 
@@ -617,6 +744,25 @@ rejected with `invalid_run_transition`-class error. The worker's own terminal tr
 likewise re-checks `cancel_requested` first inside the completing transaction, so at most
 one terminal outcome is committed per attempt (database-enforced by the conditional
 UPDATE).
+
+**Cancellation fencing boundaries (clarified in Revision 3).** Two paths can commit the
+terminal `cancelled` state, and their fencing differs deliberately:
+
+- The **worker-driven** path — the worker observes `cancel_requested` at a batch boundary
+  and commits `running → cancelled` — is fully lease-fenced: it carries the same
+  `(worker_id, lease_epoch, status='running', lease_expires_at > clock_timestamp())`
+  predicate as every other worker write (§2.8.3), so a stale or expired worker cannot
+  commit a cancellation.
+- The **request-handler** path — the cancel operation committing the terminal transition
+  directly on a `pending`/`running` row — is **not** lease-fenced. It is authorized by the
+  authenticated cancel request rather than by lease ownership, and it is safe without a
+  lease check because terminal-wins plus the conditional status check guarantee at most
+  one terminal outcome per run: whichever path commits first wins, and the other's
+  conditional UPDATE matches zero rows.
+
+Both paths converge on the same terminal-wins invariant (§5.6); the difference is only
+*which authority* admits the write (lease vs. request), and neither path can produce two
+terminal outcomes.
 
 ### 2.10 Durable progress reporting (§2 topic 10)
 
@@ -710,6 +856,7 @@ committed state cannot lose its events.
 | Submit | INSERT run (`pending`) + `JobSubmitted` event |
 | Claim | Conditional UPDATE (`pending → running`, lease) + `JobStarted` event |
 | Progress | UPDATE counters + `JobProgress` event + heartbeat columns |
+| Chunk persist | Fenced `SELECT … FOR UPDATE` lease verification + `INSERT INTO code_chunks` — one short transaction, **no lease renewal** (§2.20) |
 | Retry re-queue | UPDATE (`running → pending`) + `JobAttemptFailed` event |
 | Recovery | UPDATE (`running → pending`/`failed`) + `JobRecovered` event |
 | Terminal | Conditional UPDATE (fenced) + `JobSucceeded`/`JobFailed`/`JobCancelled` |
@@ -721,15 +868,19 @@ conditional UPDATE that re-evaluates its predicate against the latest committed 
 version, so no transaction needs SERIALIZABLE or advisory locks. The concurrency control
 is *row locks plus conditional predicates*, and the discipline is **single-row lock
 scope**: a transaction locks at most one `indexing_runs` row (plus inserts into
-`job_events`, which take no competing row locks because `(job_id, sequence)` is unique and
-append-only). No transaction ever holds a job row lock across non-database I/O (§4.3).
+`job_events` and `code_chunks`, which take no competing row locks on the job row because
+`(job_id, sequence)` is unique and append-only and chunk rows are owned by their `run_id`).
+No transaction ever holds a job row lock across non-database I/O (§4.3). The one exception
+shape — the chunk-persist transaction of §2.20 — holds the job row lock only across the
+`code_chunks` INSERT itself, which is a pure database operation.
 
 | Operation | Race / crash window | Why it is safe |
 | --- | --- | --- |
 | Submit | Two concurrent submits for the same (repo, branch) | `uq_indexing_runs_active` partial unique index admits exactly one `pending`/`running` row; the loser gets `active_run_exists`. Idempotency-key replay (§2.6) is checked in the same transaction. |
 | Claim | Two workers claim the same `pending` row | `FOR UPDATE SKIP LOCKED` serializes selection; the outer conditional UPDATE re-checks `status='pending'`, so the second claimant matches zero rows. |
 | Claim vs cancel | Cancel arrives while a claim commits | Both are conditional UPDATEs on the same row; whichever commits second re-evaluates `status` and either cancels a `running` row (legal) or finds it terminal (no-op). No interleaving can produce two terminal states. |
-| Progress/heartbeat vs lease theft | Worker writes after its lease was reclaimed | Fenced UPDATE on `(worker_id, lease_epoch)` matches zero rows; the worker observes the miss and stops (§2.8.3). The reclaimer's writes are unaffected. |
+| Progress/heartbeat vs lease theft or expiry | Worker writes after its lease was reclaimed or expired | Fenced UPDATE on `(worker_id, lease_epoch, status='running', lease_expires_at > clock_timestamp())` matches zero rows; the worker observes the miss and stops (§2.8.3). The reclaimer's writes are unaffected. |
+| Chunk persist vs recovery reclaim | Sweeper reclaims the row while a chunk-write transaction is in flight | The chunk transaction locks the job row with `SELECT … FOR UPDATE`, verifies the lease under the lock, INSERTs the chunks, and commits promptly (§2.20). The reclaim UPDATE blocks on the row lock until that commit, so reclaim cannot land between verification and write; if the locked check finds the lease expired or stolen, the chunk transaction rolls back and writes nothing. |
 | Retry re-queue vs recovery sweep | Worker re-queues the same row the sweeper is reclaiming | Both target `status='running'` with the same fencing predicate; exactly one commits (the row is no longer `running` for the other). The emitted event is therefore unique (§2.8.3). |
 | Terminal vs cancel request | Worker commits `succeeded` while a cancel is in flight | Terminal-wins rule (§2.9, §5.6): the cancel re-reads status in its transaction and no-ops on a terminal row; the worker's terminal UPDATE re-checks `cancel_requested` first. At most one terminal outcome commits. |
 | Event insert vs state change | Crash between state UPDATE and event INSERT | **Impossible by construction**: both happen in one transaction, so they commit or roll back together. This is the property that replaces the outbox dispatch-cursor window. |
@@ -828,50 +979,116 @@ P4e deliberately lands everything P4f needs, minus the streaming edges:
 - Retention/truncation surfacing (§5.2, §5.8) is designed in P4e so P4f only projects it.
 - Dependencies at P4f implementation time: `futures`, `tokio-stream` (PD-28 consequence).
 
-### 2.20 Worker fencing analysis (Revision 2, review B)
+### 2.20 Worker fencing analysis (Revision 2, review B; completed in Revision 3)
 
 Fencing must cover **every** write a worker performs, and the stores differ in what they
 can enforce. This section enumerates them and states honestly where fencing is complete
-and where it is only mitigated.
+and where it is only mitigated. Revision 3 replaced the Revision 2 chunk-write description
+("the same conditional UPDATE **or a fence-check read** within the same transaction")
+with one explicit mechanism — an unlocked fence-check read is **not** a fencing operation
+— and specified the Qdrant in-flight boundary.
 
 **Write surfaces of an indexing attempt:**
 
 | Surface | Fencing mechanism | Completeness |
 | --- | --- | --- |
-| `indexing_runs` state/lease/counter updates | Conditional UPDATE with `WHERE id=$job AND worker_id=$w AND lease_epoch=$e AND status='running'` (§2.8.3) | **Complete.** A stale epoch matches zero rows; the write cannot land. |
+| `indexing_runs` state/lease/counter updates | Conditional UPDATE with `WHERE id=$job AND worker_id=$w AND lease_epoch=$e AND status='running' AND lease_expires_at > clock_timestamp()` (§2.8.3, Revision 3 validity predicate) | **Complete.** A stale epoch or an expired lease matches zero rows; the write cannot land. |
 | `job_events` inserts | Emitted only inside the same fenced transaction as the state change (§2.14); a fenced-out worker emits nothing (§2.8.4) | **Complete.** No event can be written by a worker that no longer holds the lease. |
-| `code_chunks` inserts/deletes (PostgreSQL) | Performed inside transactions that first verify the fence (the same conditional UPDATE or a fence-check read in the same transaction) | **Complete** for PostgreSQL, subject to the transaction discipline of §4.3. |
+| `code_chunks` inserts (PostgreSQL) | Fenced transaction: `SELECT … FOR UPDATE` on the job row, lease verified **under the row lock**, INSERT performed while holding the lock (§2.20 below) | **Complete** for PostgreSQL. An unlocked SELECT is not this mechanism — see below. |
+| `code_chunks` deletes (PostgreSQL, reclaim cleanup) | Performed by the sweeper/reclaiming attempt, which owns the row by then (§2.8.7); no lease predicate needed because the reclaiming actor has already won the row | **Complete** — cleanup runs only after reclaim. |
 | Embedding computation | Stateless (provider call; no persisted side effects) | **Not applicable** — nothing to fence. |
-| **Qdrant point upserts** | **No database-side fence exists.** Qdrant has no transaction with PostgreSQL and no lease concept. | **Incomplete — mitigated, residual risk recorded below.** |
+| **Qdrant point upserts** | **No database-side fence exists.** Qdrant has no transaction with PostgreSQL and no lease concept. | **Incomplete — mitigated and bounded; residual risk recorded below.** |
 
-**The Qdrant boundary (honest limitation).** A stale worker whose lease was reclaimed can
-still be mid-flight on a Qdrant upsert batch when its fence fails on the next PostgreSQL
-write. Concretely:
+**The chunk-write fence — explicit mechanism (specified in Revision 3).** The Revision 2
+wording allowed "the same conditional UPDATE **or a fence-check read**" and left the read
+variant undefined. It is now pinned to one mechanism, because the read variant as written
+would not fence anything:
+
+> An **unlocked** `SELECT` verifying the lease is not a fence. Under READ COMMITTED its
+> predicate is evaluated once at statement start with no lock held; the subsequent
+> `INSERT INTO code_chunks` carries no lease predicate of its own; and a sweeper reclaim
+> UPDATE can commit in between — the chunk rows would then be written by a worker that no
+> longer owns the job.
+
+The chosen mechanism is a **short fenced transaction with a row lock**:
+
+1. `SELECT id, status, worker_id, lease_epoch, lease_expires_at FROM indexing_runs
+   WHERE id = $job FOR UPDATE;` — acquires the job row lock and reads the current state.
+2. Verify **under the lock**: `status = 'running'`, `worker_id = $w`,
+   `lease_epoch = $e`, and `lease_expires_at > clock_timestamp()`. If any check fails,
+   `ROLLBACK` and abandon the attempt (§2.8.3: the worker emits nothing further).
+3. `INSERT INTO code_chunks ...` **while still holding the lock**, then `COMMIT` promptly.
+
+Why the lock is the fence: a concurrent sweeper reclaim UPDATE on the same row **blocks
+until this transaction commits**, so reclaim cannot land between step 2's verification and
+step 3's write; and if the lease was already expired or stolen at step 1, the locked read
+sees it (the lock guarantees the read reflects the latest committed state) and the
+transaction rolls back without writing. The transaction is short — lock held only across
+the INSERT, a pure database operation — so it does not violate the no-locks-across-I/O
+discipline of §4.3; embedding and Qdrant I/O happen strictly outside it. Two consequences
+are deliberate:
+
+- **The chunk-write transaction does not renew the lease.** Renewal stays a separate
+  periodic fenced UPDATE (§2.8.1); progress commits must not silently extend ownership.
+- A guarded-CTE variant (a single statement combining the lease check and the INSERT with
+  the check as a CTE predicate) is an acceptable implementation detail — it is equivalent
+  to steps 1–3 when the check reads the row under the statement's own lock — but the
+  two-step form above is the normative description because it states the lock semantics
+  explicitly.
+
+**The Qdrant boundary (honest limitation; boundary specified in Revision 3).** A stale
+worker whose lease was reclaimed can still be mid-flight on a Qdrant upsert batch when its
+fence fails on the next PostgreSQL write. The per-batch order is fixed: **fenced
+chunk-persist transaction (§2.20 above) → embedding (no lock held) → Qdrant upsert** —
+the lease check cannot be made transactional with the upsert because Qdrant does not
+participate in the PostgreSQL transaction, and no amount of ordering makes the upsert
+itself lease-checked. Concretely:
 
 - A stale worker **cannot overwrite the current attempt's points**: chunk point ids are
-  random UUIDv7 per insert (`src/chunks.rs:165`), so the reclaimed attempt's points have
-  different ids from the stale worker's in-flight points. Same-id overwrite is impossible.
-- A stale worker **can create orphan points** within the same payload scope (the points it
-  upserted before its fence failed). These orphans are bounded by the in-flight batch
-  count at the moment of lease loss, not by the whole job.
+  random UUIDv7 per insert (`src/chunks.rs:165`), and the Qdrant point id *is* the chunk
+  id, so the reclaimed attempt's points have different ids from the stale worker's
+  in-flight points. Same-id overwrite is impossible.
+- A stale worker **can create orphan points** within the same payload scope — both the
+  points it upserted before its fence failed, and any **in-flight batch upsert that
+  completes after the reclaim cleanup has already run** (§2.8.7 window 1). The orphan
+  count is bounded by the in-flight batch count at the moment of lease loss, not by the
+  whole job: the existing per-batch semaphore bounds concurrency per worker task, and with
+  the recommended default of 1 in-flight batch per worker (§2.7) at most one stale upsert
+  per reclaimed attempt can land late (generally: batch concurrency ×
+  `CORE_INDEXING_WORKERS`).
+- An **optional pre-upsert lease re-check** (a cheap fenced read immediately before each
+  upsert) narrows the late-landing window but does not close it — the check and the
+  upsert are still not atomic — and **correctness does not depend on it**; it is a
+  best-effort mitigation, not part of the fence.
 - Orphans left this way satisfy the §7.6 three-condition deletion rule's preconditions
   (id not in the expected set; no `code_chunks` row pointing at it; payload scope
   matches) and are therefore **reconcilable by the future Incremental Indexing Stage 1
   reconciliation**, which is not part of P4e. P4e does not implement that reconciliation.
+  Cleanup resolves point ids from the PostgreSQL-recorded `code_chunks.id` rows *before*
+  deleting the rows (§2.8.7), so cleanup never guesses which points belong to the run.
 
 **Mitigations (recommended):**
 
-1. **Fence before each upsert batch.** The worker performs its fenced PostgreSQL chunk
-   insert for a batch *before* upserting that batch's points to Qdrant. If the fence
-   fails, the batch is abandoned before any Qdrant write for it.
+1. **Fence before each upsert batch.** The worker completes its fenced chunk-persist
+   transaction (§2.20 above) for a batch *before* embedding and upserting that batch's
+   points to Qdrant. If the fence fails, the batch is abandoned before any Qdrant write
+   for it — so a stale worker's Qdrant writes are confined to batches whose chunks were
+   already committed under a valid lease.
 2. **Cleanup on reclaim.** The recovering attempt deletes the prior attempt's chunk rows
-   and their Qdrant points (§2.8.7), which removes the stale worker's committed points
-   for the same `run_id` in the common case.
-3. **Residual orphans are left to Stage 1.** Points created by a stale worker in the
-   window between its last successful fence and lease loss, whose rows were already
-   deleted by cleanup, are §7.6-true orphans; recording them as a known limitation for
-   the reconciliation stage is the honest disposition. Adding P4e-side orphan sweeping
-   was **rejected** as scope creep into Incremental Indexing Stage 1.
+   and their Qdrant points — point ids resolved from the to-be-deleted `code_chunks` rows
+   (§2.8.7) — which removes the stale worker's committed points for the same `run_id` in
+   the common case.
+3. **Bound the in-flight window.** The per-batch semaphore (recommended default: 1
+   in-flight batch per worker task) caps how many stale upserts can land after cleanup
+   (§2.8.7 window 1). The optional pre-upsert lease re-check narrows the window further
+   but is best-effort only.
+4. **Residual orphans are left to Stage 1.** Points created by a stale worker in the
+   window between its last successful fence and lease loss — including any late in-flight
+   upsert completing after cleanup — whose rows were already deleted by cleanup, are
+   §7.6-true orphans; recording them as a known limitation for the reconciliation stage
+   is the honest disposition. Adding P4e-side orphan sweeping was **rejected** as scope
+   creep into Incremental Indexing Stage 1. P4e therefore claims **precise, bounded,
+   identifiable** Qdrant effects — not complete Qdrant fencing.
 
 **Rejected: fencing token in the Qdrant payload.** Embedding a `lease_epoch` (or `run_id`
 as a new payload field) into Qdrant points was considered and rejected: (a) it conflicts
@@ -910,6 +1127,11 @@ synchronous path interacts with the new claim protocol. The corrected design:
 - **Heartbeat during sync runs.** A long synchronous run heartbeats its lease from the
   request task (progress already doubles as heartbeat, §2.8.1), so a slow-but-alive sync
   run is never reclaimed mid-flight.
+- **Identical lease semantics (Revision 3 note).** The sync path gets no special
+  exemption: its lease obeys the same strict-expiry policy (§2.8.1) and the same fenced
+  chunk-write transaction (§2.20). A sync request task that stalls without heartbeating
+  has its writes fenced out the moment `lease_expires_at` passes, and the sweeper reclaims
+  the row per §2.8.6 — the same recovery shape as an async job.
 
 ---
 
@@ -1041,6 +1263,15 @@ short transactions; all long work (git, embedding, Qdrant) happens outside trans
 with progress committed between batches. This keeps lock contention bounded under the
 10-connection pool.
 
+**Revision 3 clarification — the chunk-write fence complies with this rule by
+construction.** The §2.20 chunk-persist transaction holds the job row lock (`SELECT …
+FOR UPDATE`) only across the `code_chunks` INSERT — a database write — and commits
+promptly; embedding and Qdrant upserts happen strictly outside any transaction that holds
+the lock (fenced persist → embed → upsert, per batch). The lock therefore never spans
+non-database I/O, and the fence does not relax §4.3. An implementation that instead
+renewed the lease inside the chunk transaction, or held the lock across the embed/upsert
+call, would violate both §2.20 and this rule.
+
 ### 4.4 Migration ordering and rollback
 
 - **Ordering:** a single new Alembic revision (proposed name `0002_durable_job_events`)
@@ -1138,6 +1369,18 @@ with progress committed between batches. This keeps lock contention bounded unde
    coalescible classes, retains terminal/durable classes, and replay reports truncation.
 5. Existing suites must stay green: `rest_contract`, `proto_contract`,
    `transport_conformance` are extended (not weakened) with the new operations.
+6. **Strict-expiry fencing tests (Revision 3):** with the sweeper *disabled*, expire a
+   lease and assert the former worker's renewal/progress/terminal/re-queue UPDATEs all
+   match zero rows and emit nothing; assert the row becomes reclaimable only via the
+   sweeper's `lease_expires_at <= clock_timestamp()` predicate.
+7. **Chunk-write fence tests (Revision 3):** concurrent sweeper reclaim and chunk-persist
+   transaction on the same row — assert the reclaim blocks on the row lock and the chunk
+   transaction either commits wholly (lease valid at lock time) or rolls back wholly
+   (lease expired/stolen at lock time); assert no `code_chunks` rows exist for an
+   abandoned attempt and no lease renewal occurs inside the chunk transaction.
+8. **Event-contract tests (Revision 3):** a reader skips (never fails on) an unknown
+   `event_type` and a higher `schema_version`; ignores an unrecognized optional payload
+   field; `(job_id, sequence)` dedup holds across a version-compatible payload change.
 
 ### 4.8 Schema changes requiring separate ADR-006 approval (explicit list)
 
@@ -1230,6 +1473,11 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   long lease (fewer writes, slow recovery).
 - **Recommendation:** lease 120s, heartbeat 30s (progress doubles as heartbeat), startup
   sweep + 30s periodic sweeper. All configurable.
+- **What is *not* open here (Revision 3):** the lease *semantics* are decided, not
+  deferred — strict expiry (§2.8.1), `clock_timestamp()` validity predicates (§2.7), and
+  the `SELECT … FOR UPDATE` chunk-write fence (§2.20) are the chosen design and are listed
+  in §7 as owner *confirmation* items, not alternatives. Only the *tunables* below remain
+  open.
 - **Postponement cost:** low — tunables, not schema. Can be decided at implementation
   time if defaults above are accepted.
 
@@ -1338,8 +1586,8 @@ is authorized by this document.**
 | E0 | Owner decisions on §5 items needed before code: coalescing (§5.1), retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12), gate strictness/deploy strategy (§5.13) | — | No | Each item has a recorded owner decision; no recommendation is treated as approved by silence |
 | E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`, §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
 | E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3 and obeys the §2.3 contract rules (closed catalog, additive payloads, required/optional split, 4 KB cap); new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
-| E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
-| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); reclaim cleanup deletes prior chunk rows + points (§2.8.7) | E3, E0(§5.4–§5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
+| E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE; all lease-validity predicates use `clock_timestamp()` (§2.7) | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs **and expired leases with the sweeper disabled (§4.7.6)**, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
+| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); chunk writes via the §2.20 fenced `SELECT … FOR UPDATE` transaction (no lease renewal inside); reclaim cleanup deletes prior chunk rows + id-resolved Qdrant points (§2.8.7) | E3, E0(§5.4–§5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); chunk-write vs reclaim concurrency test (§4.7.7); in-flight Qdrant batches bounded by the per-batch semaphore (§2.20); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
 | E5 | Async indexing bridge: wire `RepositoryIndexer` into a worker-executed job; synchronous `POST .../index` behavior **unchanged** and routed through the same claim protocol with a synthetic worker id (§2.21) | E4 | No | Existing synchronous integration tests pass unchanged; a sync run is never concurrently claimable by a worker (test); crashed sync request is recovered by the sweep (§2.21); new async path produces the same terminal `IndexRunResult` shape; partial progress visible via run query mid-run |
 | E6 | REST + gRPC job operations (§2.18): submit, get, list, cancel, poll events; OpenAPI + proto updated in the same commit | E3, E5 | No | `rest_contract` and `proto_contract` extended and green; `transport_conformance` fixtures cover submit/get/cancel/poll parity across both transports (same stable codes, §7.4 projections) |
 | E7 | Verification and failure testing pass: §4.7 suites, retention tests (if §5.2 decided), full gated run | E1–E6 | No | All ungated tests pass; gated suites pass except the known pre-existing reconcile failure (§1.1); crash/recovery/retention tests demonstrated |
@@ -1368,11 +1616,20 @@ incremental-indexing ownership/deletion rules; or any owner-decision status chan
 
 ## 7. Implementation authorization checklist (owner)
 
-- [ ] Review and accept (or request changes to) this readiness document, **Revision 2**
-      (including the §9 design-review findings and their resolutions).
+- [ ] Review and accept (or request changes to) this readiness document, **Revision 3**
+      (including the §9 design-review findings and their resolutions — the Revision 2
+      table and the Revision 3 subsection).
 - [ ] Confirm the **one state-machine addition** — `running → pending` retry re-queue
       (§2.5) — as an explicit design decision, including its `src/runs.rs` code change and
       the invariant that no schema CHECK change is required.
+- [ ] Confirm the **Revision 3 fencing decisions** (chosen design, listed for
+      confirmation — not open alternatives): **strict lease expiry** with
+      `clock_timestamp()` validity predicates on every worker write (§2.7, §2.8.1,
+      §2.8.3); the **`SELECT … FOR UPDATE` chunk-write fence** as the sole PostgreSQL
+      chunk-write mechanism, with an unlocked SELECT explicitly rejected as a fence
+      (§2.20, §2.14, §4.3); and the **precise event `schema_version` contract** — single
+      integer, no minor version, additive-optional fields do not bump it,
+      removal/reinterpretation does, unknown types/versions are skipped (§2.3).
 - [ ] Decide the §5 open items needed before implementation: **§5.1 coalescing, §5.2
       retention, §5.3 payload cap, §5.4 retry policy, §5.5 lease defaults, §5.6
       cancellation race, §5.7 idempotency scope, §5.12 outbox disposition, §5.13 gate
@@ -1385,9 +1642,13 @@ incremental-indexing ownership/deletion rules; or any owner-decision status chan
 - [ ] Confirm the synchronous `POST .../index` compatibility constraint (plan §5.4.1) is
       preserved in the authorized implementation scope, including the §2.21 same-claim-
       protocol design for the synchronous path.
-- [ ] Acknowledge the **residual Qdrant fencing limitation** (§2.20): stale workers can
-      create bounded orphan points that are deferred to Incremental Indexing Stage 1
-      reconciliation; no P4e-side orphan sweeping is implemented.
+- [ ] Acknowledge the **residual Qdrant fencing limitation** (§2.20, §2.8.7): stale
+      workers can create bounded orphan points — including in-flight upsert batches that
+      land *after* reclaim cleanup — that are deferred to Incremental Indexing Stage 1
+      reconciliation; the in-flight window is bounded by the per-batch semaphore; no
+      P4e-side orphan sweeping is implemented, and no `lease_epoch`/`run_id` is added to
+      the Qdrant payload. P4e claims precise, bounded, identifiable Qdrant effects — not
+      complete Qdrant fencing.
 - [ ] After P4e acceptance, authorize **P4f** (F1–F3) with the §5.2/§5.8 retention
       decisions recorded.
 - [ ] Confirm nothing in this document changed any status: PD-6 Deferred; PD-25 unapproved;
@@ -1446,13 +1707,39 @@ Verified against `main` @ `2454d62` at authoring time:
   Compose, or Dashboard artifact was created, modified, or executed.** No
   owner-decision status changed; no recommendation was converted to an approval.
 
+**Revision 3 verification (2026-12-27, baseline `79dac48`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == 79dac48`
+  (`docs: harden P4e durable jobs design`), clean working tree; `git fetch` confirmed the
+  remote had not advanced. `79dac48` is documentation-only, so all §1/§8 source facts
+  remain valid at the Revision 3 baseline.
+- Source facts re-read and unchanged: `src/runs.rs:29-35` transition map and
+  read-then-unconditional-UPDATE `transition()`; `src/chunks.rs:165` random UUIDv7 chunk
+  ids; `src/indexing.rs` batch flow (PostgreSQL-first, Qdrant point id = chunk id,
+  per-batch semaphore); `src/application/service.rs:94-118` synchronous index flow;
+  `src/pg.rs:19` and `database/schema.py:19` exact-equality fail-closed schema gates;
+  `0001_baseline.py` constraints (`uq_indexing_runs_active`, `uq_code_chunks_run_ordinal`,
+  status CHECK enumerates values only).
+- Incremental-indexing plan §7.6 three-condition deletion rule, OD-8 (APPROVED), and
+  OD-9 (DEFERRED) re-confirmed present and **unmodified**; §2.8.7/§2.20 reference them
+  without change, and no `lease_epoch`/`run_id` payload field is introduced.
+- Revision 3 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no re-indexing or operational cleanup was performed; no
+  owner-decision status changed; no recommendation was converted to an approval.
+
 ---
 
-## 9. Design-review findings and resolutions (Revision 2)
+## 9. Design-review findings and resolutions (Revision 2; Revision 3 subsection below)
 
-This section records the owner-review findings (1–4) and concurrency reviews (A–F), each
-with its resolution and any remaining limitation. Nothing here changes an owner-decision
-status; every resolution below is a **Recommendation** pending the §7 checklist.
+This section records the owner-review findings (1–4) and concurrency reviews (A–F) of
+Revision 2 — preserved verbatim below — followed by the Revision 3 findings from the
+review of `79dac48`. Nothing here changes an owner-decision status; every resolution
+below is a **Recommendation** pending the §7 checklist (the Revision 3 fencing decisions
+are listed there as confirmation items, not open alternatives).
+
+### Revision 2 findings (2026-12-27, review of `ceb74c4`) — preserved verbatim
 
 | # | Finding / review | Resolution (section) | Remaining limitation |
 | --- | --- | --- | --- |
@@ -1472,6 +1759,16 @@ reference fixed (was "UUIDv7 idempotency"); §2.7 claim SQL corrected (backoff p
 lease predicate removed, sole-increment note); §4.1 claim-index note updated for
 `next_attempt_at`; §6.1 E0–E5 acceptance criteria aligned with the corrected design; §7
 checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknowledgment).
+
+### Revision 3 findings (2026-12-27, review of `79dac48`)
+
+| # | Finding | Resolution (section) | Remaining limitation |
+| --- | --- | --- | --- |
+| R3-1 | The chunk-write fence was ambiguous: §2.20 allowed "the same conditional UPDATE **or a fence-check read** within the same transaction", but an unlocked SELECT is not a fencing operation — under READ COMMITTED its predicate is evaluated once with no lock, the INSERT carries no lease predicate, and a sweeper reclaim can commit in between. | §2.20 pins one normative mechanism: a short fenced transaction — `SELECT … FOR UPDATE` on the job row, lease verified **under the row lock** (`status`, `worker_id`, `lease_epoch`, `lease_expires_at > clock_timestamp()`), `INSERT INTO code_chunks` while holding the lock, prompt commit; rollback/abandon on any failed check. The lock — not the read — is the fence: a reclaim UPDATE blocks until commit. §2.14 gains the chunk-persist transaction row and the reclaim-vs-chunk-write race row; §4.3 confirms the mechanism holds the lock only across a database write; §4.7.7 adds the concurrency test. A guarded-CTE single-statement variant is noted as an equivalent implementation detail. The chunk transaction deliberately does **not** renew the lease. | Bounded residual: a lease expiring *mid-INSERT* (before COMMIT) is handled by reclaim cleanup per §2.8.7, not prevented — recorded, accepted. |
+| R3-2 | Lease-expiration semantics were ambiguous: the text read as "a lease is valid until the sweeper reclaims it", which would let a stale worker keep writing between expiry and sweep — correctness would depend on sweeper liveness. | **Strict expiry chosen** (§2.8.1): ownership is void the instant `lease_expires_at` passes, independent of the sweeper. Every worker write (renewal, progress, heartbeat, terminal, re-queue) carries `lease_expires_at > clock_timestamp()` (§2.5 invariant 1, §2.7, §2.8.3); an expired lease cannot be renewed by its former owner; the sweeper's role is recovery *latency*, not safety. Reclaimer-based expiry explicitly rejected. All lease-validity time comparisons use `clock_timestamp()` (real time), not `now()` (transaction-start), so a transaction starting before expiry cannot commit with stale-timestamp validity (§2.7); `next_attempt_at` eligibility and `started_at` deliberately keep `now()` (scheduling/observability, not validity). §2.8.5 distinguishes generation fencing (`lease_epoch`) from expiry fencing (the validity predicate) — both are required. | None on the PostgreSQL side. Lease TTL (120s) / heartbeat (30s) / sweeper interval (30s) remain tunables open in §5.5; the *semantics* are decided and listed in §7 for confirmation. |
+| R3-3 | The Qdrant side-effect boundary was underspecified: how many stale upserts can land after reclaim cleanup, in what order persistence/embed/upsert run, and whether a pre-upsert lease re-check is needed. | §2.8.7 + §2.20 specify: fixed per-batch order **fenced chunk-persist transaction → embed (no lock) → Qdrant upsert** (the lease check cannot be transactional with the upsert — different systems); the in-flight window is bounded per worker task by the existing per-batch semaphore (recommended default 1 in flight; generally batch concurrency × `CORE_INDEXING_WORKERS`); cleanup resolves point ids from PostgreSQL-recorded `code_chunks.id` rows *before* deleting rows, never by scanning Qdrant; an **optional** pre-upsert lease re-check narrows the late-landing window but does not close it and correctness does not depend on it; residual orphans (stale upsert landing after cleanup, or crash between row-delete and point-delete) satisfy the §7.6 three-condition rule and are deferred to Stage 1 reconciliation. | Acknowledged residual (owner confirmation, §7): P4e claims precise, bounded, identifiable Qdrant effects — **not** complete Qdrant fencing. No `lease_epoch`/`run_id` added to the Qdrant payload (OD-9 and the vector contract untouched); Stage 1 reconciliation not implemented in P4e. |
+| R3-4 | The event `schema_version` contract was vague: §2.3 said payload additions "bump the minor interpretation" although no minor version exists, leaving additive-vs-breaking evolution and unknown-value handling implicit. | §2.3 states the precise contract: `schema_version` is a **single integer** starting at 1 with **no minor component, deliberately absent**; **additive optional fields do not change it** and readers MUST ignore unrecognized optional fields; **removal, renaming, or reinterpretation requires a version bump** and readers MUST skip (never fail on) events with a higher-than-implemented version; unknown `event_type` values are skipped, never failed on; the version is transport-independent (no field beyond `schema_version`). §4.7.8 adds the reader-behavior tests; E2 acceptance references the contract. | None identified. |
+| R3-5 | Cancellation's fencing authority was implicit: two paths can commit terminal `cancelled` (worker-driven at a batch boundary; request-handler directly), and it was unclear whether both are lease-fenced. | §2.9 clarifies: the worker-driven path is fully lease-fenced (same predicate as all worker writes, §2.8.3); the request-handler path is **not** lease-fenced — it is authorized by the authenticated cancel request — and is safe because terminal-wins plus the conditional status check guarantee at most one terminal outcome per run. Both paths converge on the same §5.6 invariant; the difference is only which authority admits the write. | None identified. |
 
 ---
 
