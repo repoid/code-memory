@@ -8,13 +8,33 @@
 // src/application/errors.rs and is not restated here; codes are stable
 // identifiers, never localized text (§7.2 rule 8).
 //
-// gRPC status projection of Category (§7.4):
+// gRPC status projection of Category (§7.4). Every category maps
+// deterministically; the CONFLICT category splits by stable error code:
 //
-//   NOT_FOUND    -> NOT_FOUND
-//   CONFLICT     -> ALREADY_EXISTS or FAILED_PRECONDITION
+//   NOT_FOUND     -> NOT_FOUND
 //   INVALID_INPUT -> INVALID_ARGUMENT
-//   UNAVAILABLE  -> UNAVAILABLE
-//   INTERNAL     -> INTERNAL
+//   UNAVAILABLE   -> UNAVAILABLE
+//   INTERNAL      -> INTERNAL
+//
+//   CONFLICT, ALREADY_EXISTS (uniqueness: the entity the operation would
+//   create already exists):
+//     - repository_identity_conflict
+//     - project_slug_conflict_error
+//     - branch_already_exists_error
+//     - active_run_exists
+//     - chunk_conflict
+//
+//   CONFLICT, FAILED_PRECONDITION (state: the current state does not permit
+//   the operation):
+//     - branch_default_conflict_error
+//     - branch_mismatch
+//     - invalid_run_transition_error
+//     - run_not_active_error
+//
+// A Conflict error code outside both lists is a contract violation: the
+// projection table itself is incomplete, and the runtime must report
+// INTERNAL rather than guess a status. tests/proto_contract.rs pins this
+// table against src/application/errors.rs so the two cannot drift.
 //
 // The application error code travels in the Protobuf error detail so both
 // transports report the same stable code. The concrete carrier mechanism

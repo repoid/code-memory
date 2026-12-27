@@ -158,6 +158,22 @@ fn resolve_pointer(spec: &Value, reference: &str) -> Option<Value> {
     spec.pointer(pointer).cloned()
 }
 
+/// Follow `$ref` chains to the final node. Returns an owned value for test
+/// ergonomics; the chain depth is bounded to avoid pathological documents.
+fn deref(spec: &Value, node: &Value) -> Value {
+    let mut current = node.clone();
+    for _ in 0..20 {
+        let Some(reference) = current.get("$ref").and_then(|value| value.as_str()) else {
+            break;
+        };
+        match resolve_pointer(spec, reference) {
+            Some(resolved) => current = resolved,
+            None => break,
+        }
+    }
+    current
+}
+
 fn placeholders(path: &str) -> BTreeSet<String> {
     path.split('/')
         .filter(|segment| segment.starts_with('{') && segment.ends_with('}'))
@@ -484,6 +500,208 @@ async fn framework_rejections_render_their_documented_bodies() {
         text, "Expected request with `Content-Type: application/json`",
         "the 415 body is a fixed string"
     );
+}
+
+/// An operation is body-bearing exactly when it declares a `400` or `415`
+/// response: those statuses can only be produced by Axum parsing the request
+/// body, so an operation that declares them must accept a JSON body. This is
+/// the same set the behavioral probes below exercise.
+const BODY_BEARING_OPERATIONS: &[(&str, &str)] = &[
+    ("post", "/projects"),
+    ("post", "/projects/{project_id}/repositories"),
+    (
+        "post",
+        "/projects/{project_id}/repositories/{repository_id}/index",
+    ),
+    ("post", "/projects/{project_id}/search"),
+];
+
+#[test]
+fn framework_rejection_responses_declare_their_media_types() {
+    let spec = spec();
+    let paths = spec["paths"].as_object().expect("paths");
+
+    let mut body_bearing: BTreeSet<String> = BTreeSet::new();
+    let mut checked_400 = 0;
+    let mut checked_415 = 0;
+    let mut checked_422_body = 0;
+    let mut checked_422_without_body = 0;
+
+    for (path, item) in paths {
+        let item = item.as_object().unwrap_or_else(|| panic!("path {path}"));
+        for method in HTTP_METHODS {
+            let Some(op) = item.get(method) else {
+                continue;
+            };
+            let responses = op["responses"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{method} {path} responses"));
+            let is_body_bearing = responses.contains_key("400") || responses.contains_key("415");
+            if is_body_bearing {
+                body_bearing.insert(format!("{method} {path}"));
+            }
+
+            // 400 and 415 are framework rejections: they must declare exactly
+            // one media type, `text/plain`, whose schema is a plain string.
+            for status in ["400", "415"] {
+                let Some(response) = responses.get(status) else {
+                    continue;
+                };
+                let resolved = deref(&spec, response);
+                let label = format!("{status} {method} {path}");
+                let content = resolved["content"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{label} must declare content"));
+                assert_eq!(
+                    content.len(),
+                    1,
+                    "{label} must declare only text/plain, got {:?}",
+                    content.keys().collect::<Vec<_>>()
+                );
+                let plain = content
+                    .get("text/plain")
+                    .unwrap_or_else(|| panic!("{label} must declare text/plain"));
+                let schema = deref(&spec, &plain["schema"]);
+                assert_eq!(
+                    schema["type"],
+                    json!("string"),
+                    "{label} schema must be a plain string"
+                );
+                if status == "400" {
+                    assert!(
+                        schema["pattern"].as_str().is_some(),
+                        "the 400 string schema must constrain the rejection prefix"
+                    );
+                    checked_400 += 1;
+                } else {
+                    assert!(
+                        schema["enum"]
+                            .as_array()
+                            .is_some_and(|values| !values.is_empty()),
+                        "the 415 string schema must pin the fixed rejection string"
+                    );
+                    checked_415 += 1;
+                }
+            }
+
+            // 422 is the application JSON error on every operation; a
+            // body-bearing operation additionally declares the plain-text Axum
+            // `JsonDataError` body. An operation without a request body cannot
+            // produce that plain-text 422, so it declares JSON only.
+            if let Some(response) = responses.get("422") {
+                let resolved = deref(&spec, response);
+                let label = format!("422 {method} {path}");
+                let content = resolved["content"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{label} must declare content"));
+                assert!(
+                    content.contains_key("application/json"),
+                    "{label} must declare application/json"
+                );
+                if is_body_bearing {
+                    let plain = content.get("text/plain").unwrap_or_else(|| {
+                        panic!("body-bearing {label} must also declare text/plain")
+                    });
+                    let schema = deref(&spec, &plain["schema"]);
+                    assert_eq!(
+                        schema["type"],
+                        json!("string"),
+                        "the {label} text/plain schema must be a plain string"
+                    );
+                    checked_422_body += 1;
+                } else {
+                    assert!(
+                        !content.contains_key("text/plain"),
+                        "an operation without a request body must not declare a text/plain 422"
+                    );
+                    checked_422_without_body += 1;
+                }
+            }
+        }
+    }
+
+    let expected_body_bearing: BTreeSet<String> = BODY_BEARING_OPERATIONS
+        .iter()
+        .map(|(method, path)| format!("{method} {path}"))
+        .collect();
+    assert_eq!(
+        body_bearing, expected_body_bearing,
+        "the body-bearing operation set must be exactly the four POST endpoints"
+    );
+    assert_eq!(checked_400, 4, "expected four 400 responses");
+    assert_eq!(checked_415, 4, "expected four 415 responses");
+    assert_eq!(
+        checked_422_body, 4,
+        "expected four body-bearing 422 responses"
+    );
+    assert_eq!(
+        checked_422_without_body, 3,
+        "expected three body-less 422 responses"
+    );
+}
+
+fn assert_plain_text_content_type(response: &reqwest::Response, label: &str) {
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_else(|| panic!("{label} must declare a Content-Type"));
+    assert!(
+        content_type.starts_with("text/plain"),
+        "{label} must render plain text, got {content_type:?}"
+    );
+}
+
+#[tokio::test]
+async fn framework_rejections_carry_their_documented_content_type() {
+    let base = spawn_router(lazy_service()).await;
+    let client = reqwest::Client::new();
+
+    for &(_, path) in BODY_BEARING_OPERATIONS {
+        let url = format!("{}{}", base, substitute(path));
+
+        // 400: malformed JSON sent with a JSON content type. Axum's
+        // `JsonSyntaxError` renders plain text, matching the spec declaration.
+        let syntax = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            syntax.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "POST {path} with malformed JSON must be a 400"
+        );
+        assert_plain_text_content_type(&syntax, &format!("400 POST {path}"));
+        let text = syntax.text().await.expect("text body");
+        assert!(
+            text.starts_with("Failed to parse the request body as JSON: "),
+            "unexpected 400 body for POST {path}: {text:?}"
+        );
+
+        // 415: a non-JSON content type. Axum's `MissingJsonContentType` renders
+        // plain text with a fixed string, matching the spec declaration.
+        let missing = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body("{}")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            missing.status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "POST {path} with a non-JSON content type must be a 415"
+        );
+        assert_plain_text_content_type(&missing, &format!("415 POST {path}"));
+        let text = missing.text().await.expect("text body");
+        assert_eq!(
+            text, "Expected request with `Content-Type: application/json`",
+            "the 415 body is a fixed string for POST {path}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -858,16 +858,25 @@ tests serve; see `rust-core-stage-c-notes.md` §9 and the architecture doc §4.4
 is specified by the hand-maintained OpenAPI 3.1 document
 `services/code-memory-rs/openapi/code-memory-rest.openapi.json` and validated in both directions by
 `tests/rest_contract.rs` (route-table parity, `$ref`/parameter resolution, documented error and
-framework-rejection bodies, and a PG-gated success-schema drift test). Error mapping is
-specified and tested; versioning, pagination, and idempotency remain **specified-but-unimplemented**
-future-evolution rules (architecture doc §5.2–§5.4) — the current surface has no URL version prefix,
-cursor pagination, or idempotency keys, and P4b deliberately preserved the existing behaviour rather
-than adding them — and **P4c (gRPC/Protobuf surface) is specified but its runtime acceptance is NOT
+framework-rejection bodies, and a PG-gated success-schema drift test; a correction pass hardened the
+suite to 11 tests, pinning the `text/plain`/dual-media-type declarations for framework rejections
+against the actual Axum router — the OpenAPI document itself needed no change, the finding did not
+reproduce). Error mapping is specified and tested; versioning, pagination, and idempotency remain
+**specified-but-unimplemented** future-evolution rules (architecture doc §5.2–§5.4) — the current
+surface has no URL version prefix, cursor pagination, or idempotency keys, and P4b deliberately
+preserved the existing behaviour rather than adding them — and **P4c (gRPC/Protobuf surface) is
+specified but its runtime acceptance is NOT
 met**: the versioned wire contract exists at `services/code-memory-rs/proto/code_memory/v1/`
 (package `code_memory.v1`, 9 unary RPCs mirroring `ApplicationService`, structured error detail per
 §7.4, validated by `tests/proto_contract.rs` with the system `protoc`), but there is no Tonic
 server, no HTTP/2 gRPC endpoint, and no streaming RPC; the P4c acceptance criteria above remain
-unimplemented and require their own implementation authorization. P4d–P4f are **not started**. P1 is
+unimplemented and require their own implementation authorization. A correction pass hardened
+`tests/proto_contract.rs` to 12 tests — descriptor-level wire-identity pinning (field name, tag
+number, cardinality, type, reserved-number/name reuse) and a deterministic gRPC error projection
+that splits `Conflict` by stable error code into `ALREADY_EXISTS` (uniqueness) vs
+`FAILED_PRECONDITION` (state), with the table pinned in both directions against the `.proto` header
+and `src/application/errors.rs` (architecture doc §7.4, §15.6) — while the P4c runtime acceptance
+above stays unmet. P4d–P4f are **not started**. P1 is
 **not started** (`services/dashboard` absent). Approving PD-26…PD-29 authorizes the architecture
 only; each phase still requires its own implementation authorization. Approving PD-28 authorizes the
 job model but does not by itself authorize the job/event schema migration, which requires separate

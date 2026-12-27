@@ -646,13 +646,37 @@ gRPC uses its own status codes. The mapping is a projection of the same applicat
 | Application category | gRPC status |
 | --- | --- |
 | `NotFound` | `NOT_FOUND` |
-| `Conflict` | `ALREADY_EXISTS` or `FAILED_PRECONDITION` |
+| `Conflict` | `ALREADY_EXISTS` or `FAILED_PRECONDITION` (decided per error code, below) |
 | `InvalidInput` | `INVALID_ARGUMENT` |
 | `Unavailable` | `UNAVAILABLE` |
 | `Internal` | `INTERNAL` |
 
 The application error code travels in the Protobuf error detail so both transports report the same
 stable code. Transport-specific status is idiomatic; the application code is not.
+
+The `Conflict` category splits **deterministically by stable error code**, not by message text.
+The rule: if the entity the operation would create already exists, the status is `ALREADY_EXISTS`
+(uniqueness); if the operation is rejected because the current state does not permit it, the status
+is `FAILED_PRECONDITION` (state). Every `Conflict` error code is assigned to exactly one list
+(pinned against `src/application/errors.rs` by `tests/proto_contract.rs`):
+
+| Error code | gRPC status | Rationale |
+| --- | --- | --- |
+| `repository_identity_conflict` | `ALREADY_EXISTS` | Canonical identity already registered (uniqueness) |
+| `project_slug_conflict_error` | `ALREADY_EXISTS` | Slug already registered (uniqueness) |
+| `branch_already_exists_error` | `ALREADY_EXISTS` | Branch already exists (uniqueness) |
+| `active_run_exists` | `ALREADY_EXISTS` | An active run for the same scope already exists (uniqueness) |
+| `chunk_conflict` | `ALREADY_EXISTS` | Chunk insert conflicted on an existing identity (uniqueness) |
+| `branch_default_conflict_error` | `FAILED_PRECONDITION` | Repository already has a default branch (state) |
+| `branch_mismatch` | `FAILED_PRECONDITION` | Requested branch does not match the checkout (state) |
+| `invalid_run_transition_error` | `FAILED_PRECONDITION` | Run lifecycle does not permit the transition (state) |
+| `run_not_active_error` | `FAILED_PRECONDITION` | Run is not in the state the operation requires (state) |
+
+A `Conflict` code that appears in neither list is a contract violation in the projection table
+itself: the runtime must report `INTERNAL` rather than guess a status, and the contract test fails
+closed rather than letting the two definitions drift. Errors outside the application taxonomy
+(driver text, panics) project to `INTERNAL` with the stable code, never with raw implementation
+detail (§7.2 rule 8).
 
 ### 7.5 Existing API-contract gap (preserved)
 
@@ -1119,19 +1143,28 @@ adapters, asserting equivalent application semantics rather than identical wire 
 
 ### 13.2 Contract tests
 
-- Validate REST responses against the OpenAPI document. **Implemented (P4b):**
-  `tests/rest_contract.rs` asserts the spec's route table equals the canonical route table, every
-  `$ref` resolves, every path parameter is declared, the production router serves exactly the
-  documented routes (no undocumented route returns 200–405), application errors render the exact
-  `{"status","error_code","message"}` body, framework rejections render their documented 400/415/422
-  bodies, and — gated on `CODE_MEMORY_TEST_DATABASE_URL` — success-path response key sets equal the
-  documented schema properties.
-- Validate gRPC messages against the `.proto` definitions. **Specification validated (P4c):**
-  `tests/proto_contract.rs` compiles `proto/code_memory/v1/` with the system `protoc` (skipped
-  gracefully when absent), pins the package/syntax, forbids imports escaping the contract package,
-  enforces unique field numbers, and asserts the service and message field sets equal the canonical
-  `ApplicationService` surface. Behavioural validation against a running gRPC server lands with the
-  future Tonic runtime.
+- Validate REST responses against the OpenAPI document. **Implemented (P4b, hardened in the
+  P4b/P4c correction pass):** `tests/rest_contract.rs` asserts the spec's route table equals the
+  canonical route table, every `$ref` resolves, every path parameter is declared, the production
+  router serves exactly the documented routes (no undocumented route returns 200–405), application
+  errors render the exact `{"status","error_code","message"}` body, framework rejections render their
+  documented 400/415/422 bodies, every body-bearing operation's framework-rejection responses declare
+  the media types Axum actually emits (`text/plain` for 400/415; both `application/json` and
+  `text/plain` for 422 deserialization failures), and — gated on `CODE_MEMORY_TEST_DATABASE_URL` —
+  success-path response key sets equal the documented schema properties.
+- Validate gRPC messages against the `.proto` definitions. **Specification validated (P4c,
+  hardened in the P4b/P4c correction pass):** `tests/proto_contract.rs` compiles
+  `proto/code_memory/v1/` with the system `protoc` (skipped gracefully when absent), pins the
+  package/syntax, forbids imports escaping the contract package, enforces unique field numbers, and
+  asserts the service and message field sets equal the canonical `ApplicationService` surface. On
+  top of that it pins **wire identity**: every message field's name, tag number, cardinality
+  (singular / optional / repeated / map), and type against a canonical wire table — validated both
+  against the `.proto` text and, where `protoc` exists, against the compiled `FileDescriptorSet`
+  with a dependency-free descriptor reader; reserved field numbers and names are asserted never to
+  be reused. The deterministic gRPC error projection of §7.4 is pinned in both directions: the
+  `errors.proto` header table equals the canonical Conflict-code projection, and every
+  `Category::Conflict` code constructed in `src/application/errors.rs` appears in it exactly once.
+  Behavioural validation against a running gRPC server lands with the future Tonic runtime.
 - Assert that both transports report the **same stable application error codes** for the same
   failure, differing only in transport status representation (§7.3, §7.4). Deferred to P4d.
 
@@ -1144,10 +1177,10 @@ surfaced rather than silent; and **subscription disconnect does not cancel the d
 ### 13.4 Existing suites
 
 Rust: `conformance.rs` (18), `integration_pg.rs` (4), `integration_qdrant.rs` (7),
-`qualification.rs` (5), `rest_contract.rs` (9, P4b), `proto_contract.rs` (7, P4c), plus lib unit
-tests — 111 passing ungated at the P4c commit (lib 54, application 7, conformance 18,
-integration_pg 4 early-return, integration_qdrant 7, qualification 5, rest_contract 9,
-proto_contract 7).
+`qualification.rs` (5), `rest_contract.rs` (11, P4b + correction), `proto_contract.rs` (12, P4c +
+correction), plus lib unit tests — 118 passing ungated at the correction commit (lib 54,
+application 7, conformance 18, integration_pg 4 early-return, integration_qdrant 7, qualification 5,
+rest_contract 11, proto_contract 12).
 
 ### 13.5 Canonical-contract traceability (recommended)
 
@@ -1367,6 +1400,61 @@ Verified on top of `aa67155`:
   authorization.
 - No Cargo dependency added; no Rust source, schema, migration, Python, Dashboard, container, or
   runtime behaviour changed. No owner-decision status changed; P4d–P4f remain unauthorized.
+
+### 15.6 P4b/P4c correction record (contract validation hardening)
+
+Verified on top of `5df8951`, addressing three review findings only — no new architectural stage:
+
+- **Finding 1 (P4b response completeness) — investigated, no spec change needed.** The review
+  finding claimed the OpenAPI document omits response content for HTTP 400/415 framework rejections.
+  Verification against the committed document and the actual Axum 0.8 router showed the spec already
+  declares `text/plain` content for every 400 and 415 on the body-bearing POST endpoints, and
+  declares both `application/json` and `text/plain` for the 422 deserialization-failure responses
+  (Axum renders every `JsonRejection` body, including 422, as `text/plain`; the dual declaration
+  covers both rejection paths). The GET
+  endpoints correctly declare `application/json` only, since they accept no body. The OpenAPI file
+  is **unchanged**; the finding did not reproduce against the committed spec.
+- **Regression tests added anyway (P4b).** `tests/rest_contract.rs` grew from 9 to 11 tests:
+  `framework_rejection_responses_declare_their_media_types` walks every body-bearing operation and
+  asserts each 400/415 response declares `text/plain` with a string schema and each 422 declares
+  both media types; `framework_rejections_carry_their_documented_content_type` drives the production
+  router with malformed JSON, wrong content type, and type-mismatched JSON, asserting the actual
+  `Content-Type` headers match the declared media types.
+- **Finding 2 (P4c wire compatibility) — fixed.** `tests/proto_contract.rs` grew from 7 to 12
+  tests. New guarantees: (a) a canonical wire table pins every message field's name, tag number,
+  cardinality (`Singular`/`Optional`/`Repeated`/`Map`), and type; (b) the table is validated against
+  the `.proto` text always, and against the compiled `FileDescriptorSet` whenever `protoc` exists —
+  via a dependency-free descriptor-set reader (no new Cargo dependency), so descriptor-level checks
+  run in CI; (c) map fields are recognised through their synthetic entry messages, and a synthetic
+  entry leaking to top level fails the test; (d) field numbers are asserted unique, positive, and
+  never reused from `reserved` ranges or names, recursively across nested messages. Existing
+  package, service, RPC, import-isolation, and canonical message-set checks are preserved; the
+  `protoc`-absent graceful skip is preserved for the descriptor tests. No `.proto` field number or
+  type was changed.
+- **Finding 3 (gRPC error mapping determinism) — fixed.** §7.4 and the `errors.proto` header now
+  define a deterministic projection: the `Conflict` category splits by **stable error code**, not by
+  message text — `ALREADY_EXISTS` for uniqueness conflicts (`repository_identity_conflict`,
+  `project_slug_conflict_error`, `branch_already_exists_error`, `active_run_exists`,
+  `chunk_conflict`) and `FAILED_PRECONDITION` for state conflicts
+  (`branch_default_conflict_error`, `branch_mismatch`, `invalid_run_transition_error`,
+  `run_not_active_error`). A code outside both lists is a contract violation: the runtime reports
+  `INTERNAL` rather than guessing, and the contract test fails closed. The existing application
+  error model already carries the stable code on every error, so **no application-contract
+  adjustment was needed**. Mapping stays transport-specific: no gRPC type or dependency reaches the
+  application layer. Two new contract tests pin the header table against the canonical projection
+  and every `Category::Conflict` code constructed in `src/application/errors.rs` against the
+  projection exactly once.
+- **Verification.** `cargo fmt --check`, `cargo check --all-targets`, and
+  `cargo clippy --all-targets -- -D warnings` clean. Ungated `cargo test`: **118 passed, 0 failed**
+  (rest_contract 11, proto_contract 12, remainder as §15.5). `protoc` (libprotoc 37.0) compiles the
+  package cleanly. Gated run with `CODE_MEMORY_TEST_DATABASE_URL`: `rest_contract` 11/11;
+  `integration_pg` 3/4 with the same pre-existing
+  `reconcile_classifies_backend_points_against_postgres` failure recorded in §15.2, untouched here.
+- **Status preserved.** Tonic server/client adapters, HTTP/2 gRPC runtime endpoints, streaming RPC
+  runtime, and the gRPC health protocol remain **not implemented**; health protocol implementation
+  remains deferred; P4d–P4f remain unauthorized. No owner-decision status changed. No Cargo
+  dependency added; no handler, DTO, route, schema, migration, Python, Dashboard, container, vector
+  backend, Redis, or Compose change.
 
 ---
 

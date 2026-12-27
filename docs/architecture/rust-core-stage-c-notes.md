@@ -280,3 +280,31 @@ P4c specified the versioned gRPC wire contract; it added **no runtime**. The ful
 - **Verification.** fmt/check/clippy clean; 111 tests pass ungated (proto_contract 7 added).
 - **Not changed.** Rust source, wire behaviour, dependencies, schema, migrations, Python, and every
   owner-decision status. P4d–P4f remain unauthorized.
+
+## 12. Post-Stage-C update: P4b/P4c contract validation correction pass
+
+A bounded correction pass addressed three review findings on the completed P4b/P4c work; it added
+**no runtime and no new dependencies**. The full record is in
+[application-transport-and-reactive-event-architecture.md](application-transport-and-reactive-event-architecture.md)
+§15.6.
+
+- **P4b finding did not reproduce.** The committed OpenAPI document already declares `text/plain`
+  for the 400/415 framework rejections and dual media types for 422 deserialization failures; the
+  spec file is unchanged. `tests/rest_contract.rs` grew 9 → 11 tests, pinning those declarations
+  structurally and against the actual Axum router's `Content-Type` behaviour.
+- **P4c wire identity hardened.** `tests/proto_contract.rs` grew 7 → 12 tests: a canonical wire
+  table pins every field's name, tag number, cardinality, and type, validated against the `.proto`
+  text always and against the compiled `FileDescriptorSet` (via a dependency-free descriptor
+  reader) whenever `protoc` exists; reserved numbers/names are asserted never reused. No `.proto`
+  field number or type changed.
+- **gRPC error mapping made deterministic.** §7.4 and the `errors.proto` header now split
+  `Conflict` by stable error code: `ALREADY_EXISTS` (uniqueness) vs `FAILED_PRECONDITION` (state),
+  with a fail-closed rule for codes outside the table. Pinned in both directions by contract tests
+  against the header and `src/application/errors.rs`. No application-contract change was needed —
+  the stable code already travels on every error.
+- **Verification.** fmt/check/clippy clean; 118 tests pass ungated (rest_contract 11,
+  proto_contract 12); gated `rest_contract` 11/11; `integration_pg` 3/4 with the same pre-existing
+  failure recorded in the architecture doc §15.2.
+- **Not changed.** Handlers, DTOs, routes, wire behaviour, dependencies, schema, migrations,
+  Python, Qdrant, Redis, Compose, and every owner-decision status. Tonic/HTTP-2/streaming runtime
+  and the health protocol remain unimplemented; P4d–P4f remain unauthorized.
