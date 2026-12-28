@@ -53,6 +53,29 @@ Baseline re-verified at revision time: git `main` @ `bd11dac`, clean working tre
 `HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
 owner-decision status changed; OD-8, OD-9, and the incremental-indexing §7.6 deletion rule
 are unchanged. The findings are recorded in §9 (Revision 4 subsection).
+**Revision 5:** 2026-12-28 — documentation-only final technical-consistency refinement.
+Four corrections, none of which changes any contract or decision status: (1) the worker-count
+settings key is corrected to the **existing** `INDEXING_WORKERS` key (verified in
+`src/config.rs`; `compose.yaml` sets it to 1) — the earlier `CORE_INDEXING_WORKERS` name
+does not exist and is not introduced (§2.7, §2.8.7, §2.20, §9 R3-3 record); (2) the §5.2
+retention index recommendation is re-validated against the actual pruning query — the
+earlier "recommended `(job_id, created_at)`" is **retracted** (the query is run-driven and
+carries no event-age predicate; the existing `UNIQUE (job_id, sequence)` index suffices;
+no new pruning index is required; the final index shape remains open as part of the §5.2
+decision before E1) — no benchmark exists, so no optimality is claimed (§5.2, §4.1, §4.6,
+§6.1 E1); (3) the §5.4 retry classification is refined into an explicit SQLSTATE-aware
+whitelist of retryable/non-retryable candidates with the precise backoff formula,
+attempt-number convention, and configurable BASE/CAP defaults, and the §2.16 statement
+that `deadline_at` expiry is a "retryable timeout" is **corrected** — the absolute
+deadline is terminal and non-retryable (§5.4, §2.16, §2.8.7); (4) the §5.5 startup check
+"sweeper interval ≥ one heartbeat period" is **removed as a correctness gate** —
+correctness rests on strict expiry + fencing, and `sweeper_interval ≤ lease_ttl` is
+recommended only as an operational recovery-latency guard (§5.5; the R4-3 record is
+annotated accordingly). Baseline re-verified at revision time: git `main` @ `c9da176`
+(`docs: resolve final P4e consistency gaps`), clean working tree, `HEAD == origin/main`.
+No Rust source, Python source, migration, schema, infra, or owner-decision status changed;
+OD-8, OD-9, PD-6, PD-25, and the incremental-indexing §7.6 deletion rule are unchanged.
+The findings are recorded in §9 (Revision 5 subsection).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -456,9 +479,12 @@ the one-active-run uniqueness and the client-visible job identity across retries
 
 ### 2.7 Worker execution and bounded concurrency (§2 topic 7)
 
-- A **WorkerPool** runs `CORE_INDEXING_WORKERS` (existing settings key, default 1)
-  in-process Tokio tasks. Concurrency is bounded by configuration, never by request
-  arrival (architecture §8.3).
+- A **WorkerPool** runs `INDEXING_WORKERS` (the **existing** settings key, verified in
+  `src/config.rs`: default 1, range-validated 1–64 at load; `compose.yaml` sets 1)
+  in-process Tokio tasks. P4e **reuses this key and introduces no new worker-count
+  configuration** — the existing key already provides the validated bound, so a separate
+  `CORE_INDEXING_WORKERS`-style key would duplicate it. Concurrency is bounded by this
+  validated configuration, never by request arrival (architecture §8.3).
 - Claim protocol (single statement, safe under multiple workers):
 
   ```sql
@@ -730,8 +756,10 @@ stale worker act — it can only delay the row's return to `pending`/terminal st
 
 - **Bounded retries.** `max_attempts` (recommended default 3; **open**, §5.4) bounds the
   number of *claims* (§2.8.2). Only retryable failure classes are retried; classification
-  is **open** (§5.4) — e.g. embedding/vector-provider unavailability is retryable, invalid
-  input or repository-identity errors are not.
+  is **open** (§5.4) and — per the Revision 5 refinement — is a SQLSTATE-aware
+  whitelist: embedding/vector-provider transient unavailability and connection-level
+  PostgreSQL failures (SQLSTATE class `08`, `40001`, `40P01`) are retryable candidates;
+  invalid input, identity errors, and deterministic constraint/data errors are not.
 - **Backoff via `next_attempt_at`.** A retryable re-queue sets
   `next_attempt_at = now() + backoff(attempt)`, recommended exponential
   `BASE × 2^(attempt-1)` with `BASE = 30s` capped at `CAP = 10m` (**open**, §5.4). The
@@ -771,7 +799,7 @@ stale worker act — it can only delay the row's return to `pending`/terminal st
      has deleted the run's points, recreating an orphan point. The in-flight window is
      bounded per worker task by the existing per-batch semaphore (§2.7): with the
      recommended default of 1 in-flight batch per worker, at most one stale upsert per
-     reclaimed attempt can land late (generally: batch concurrency × `CORE_INDEXING_WORKERS`).
+     reclaimed attempt can land late (generally: batch concurrency × `INDEXING_WORKERS`).
      An **optional** pre-upsert lease re-check narrows this window but does not close it,
      and correctness does **not** depend on it.
   2. **Crash between row-delete and point-delete.** Leaves recorded points undeleted.
@@ -981,8 +1009,15 @@ progress transaction); a reclaimed attempt starts from the repository's current 
 as a fresh full attempt, **after the prior attempt's chunk rows and Qdrant points for this
 `run_id` are deleted** per the corrected re-execution protocol (§2.8.7 — chunk ids are
 random per insert, so re-execution is not inherently idempotent and requires the cleanup
-step); `error_message` remains the human-readable terminal detail. `deadline_at` expiry is
-classified as a retryable timeout when attempts remain, else terminal failure.
+step); `error_message` remains the human-readable terminal detail. **`deadline_at`
+exhaustion is terminal and non-retryable (corrected in Revision 5):** `deadline_at` is an
+absolute wall-clock bound, so a job that reaches it cannot complete within it and
+re-queueing cannot change that — exhaustion commits terminal `failed` regardless of
+attempts remaining, and retry scheduling never extends `deadline_at` (§5.4). Transient
+*per-attempt* timeouts (embedding/Qdrant/PostgreSQL) remain retryable candidates under
+the §5.4 whitelist; the earlier text classifying `deadline_at` expiry as a "retryable
+timeout when attempts remain" conflated the absolute job deadline with per-attempt
+transient timeouts and is superseded.
 
 ### 2.17 Observability (§2 topic 18)
 
@@ -1138,7 +1173,7 @@ itself lease-checked. Concretely:
   whole job: the existing per-batch semaphore bounds concurrency per worker task, and with
   the recommended default of 1 in-flight batch per worker (§2.7) at most one stale upsert
   per reclaimed attempt can land late (generally: batch concurrency ×
-  `CORE_INDEXING_WORKERS`).
+  `INDEXING_WORKERS`).
 - An **optional pre-upsert lease re-check** (a cheap fenced read immediately before each
   upsert) narrows the late-landing window but does not close it — the check and the
   upsert are still not atomic — and **correctness does not depend on it**; it is a
@@ -1276,9 +1311,14 @@ Constraints and indexes:
 - `UNIQUE (job_id, sequence)` — the replay/dedup contract, database-enforced.
 - `CHECK (sequence >= 1)`, `CHECK (event_type <> '')`.
 - Index `(job_id, sequence)` is provided by the unique constraint.
-- Index `(created_at)` or partial `(status)`-joined pruning index — exact pruning index
-  shape follows the retention decision (§5.2); recommended `(job_id, created_at)` to make
-  per-job pruning cheap.
+- **Pruning index shape — open, part of the §5.2 decision; settled before E1.** The
+  earlier "recommended `(job_id, created_at)`" is **retracted (Revision 5)**: the pruning
+  query specified in §5.2 is run-driven and joins on `job_id`, which the existing
+  `UNIQUE (job_id, sequence)` index already serves, so no new pruning index is required
+  under the recommended policy — and neither `(job_id, created_at)` nor `(created_at)`
+  matches that query's predicates. If the owner's §5.2 decision implies a different query
+  shape, the matching index is re-evaluated against real data and re-listed here and
+  under §4.8 (no benchmark exists; no optimality is claimed for any shape).
 - FK `ON DELETE RESTRICT` — events outlive nothing implicitly; run deletion (if ever
   authorized; none is) must handle events explicitly.
 
@@ -1429,7 +1469,8 @@ call, would violate both §2.20 and this rule.
   terminal jobs after a configurable window (default 30 days), **always retain the run
   row and its terminal event** (or the run row alone with terminal state; the terminal
   event itself is small and recommended for retention). Pruning is a periodic maintenance
-  task, not a trigger; exact mechanism follows the decision.
+  task, not a trigger; the concrete batched pruning query, its eligibility definition,
+  and the index evaluation are specified in §5.2.
 - **Replay after truncation (open, §5.8):** recommended — a replay request whose cursor
   is below the lowest retained sequence receives an explicit
   `events_retention_truncated` error carrying the lowest retained sequence, so the client
@@ -1542,6 +1583,67 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
 - **Recommendation:** **B**, default 30 days, configurable; terminal events and run rows
   retained. Pruning is a periodic task in the worker runtime (or a documented operator
   job) — **open** whether in-process or operator-run.
+- **The actual pruning query (specified in Revision 5; the earlier index recommendation
+  is retracted below).** Eligibility under policy B is anchored at the *run's terminal
+  completion time*, not at event age: an event row is eligible only when its run is
+  terminal, the retention window has elapsed since that terminal completion, and the
+  event is not a terminal class. The query this policy implies, executed in **bounded
+  batches** (one short transaction per batch, repeated until zero rows, with a pause
+  between batches so a large backlog cannot monopolize the 10-connection pool):
+
+  ```sql
+  -- one batch; $batch_size keeps each transaction short and bounded
+  WITH batch AS (
+    SELECT e.id
+      FROM indexing_runs r
+      JOIN job_events e ON e.job_id = r.id
+     WHERE r.status IN ('succeeded', 'failed', 'cancelled')
+       AND COALESCE(r.finished_at, r.updated_at) <= now() - $retention
+       AND e.event_type NOT IN ('JobSucceeded', 'JobFailed', 'JobCancelled')
+     LIMIT $batch_size
+  )
+  DELETE FROM job_events e USING batch b WHERE e.id = b.id;
+  ```
+
+  This identifies terminal jobs via `r.status`, measures the retention window from the
+  terminal completion timestamp (`finished_at`, falling back to `updated_at` for rows
+  where it was never set), and selects exactly the non-terminal event classes of those
+  jobs. Terminal events and the run rows themselves are never touched.
+- **Index evaluation for that query (no benchmark exists; no optimality is claimed).**
+  The query is **run-driven**: the filtering predicates are on `indexing_runs`
+  (terminal status + old terminal completion), and the join into `job_events` is on
+  `job_id`. Consequences:
+  - The events side of the join is already served by the existing
+    `UNIQUE (job_id, sequence)` index (§4.1) — its leading column is `job_id`. The
+    `event_type` filter applies after the row fetch, at the documented per-run event
+    volume (tens to low hundreds of rows, §4.6).
+  - The runs side filters on `status`/`finished_at`; `indexing_runs` holds one row per
+    run, so a scan is acceptable at P4e scale. If run volume ever grows to make this
+    expensive, a partial index on `(finished_at)` restricted to terminal statuses is the
+    candidate to evaluate against real data at that time — not now.
+  - **`(job_id, created_at)` — retracted.** Its leading column `job_id` only helps a
+    *per-job* (equality-driven) pruning query, but the retention predicate is age-based
+    across all jobs, and the analyzed query carries **no event-age predicate at all**
+    (eligibility is anchored at terminal completion, not at `created_at`). Neither
+    column matches the query's access path; the earlier "recommended `(job_id,
+    created_at)`" was made without a defined query and is withdrawn.
+  - **`(created_at)`** would only match an *event-age-driven* pruning variant (delete
+    events older than a cutoff, then check each run's state). That variant implements a
+    different policy (events of long-running jobs would be pruned before terminal
+    completion, contradicting policy B), so `(created_at)` does not serve the recommended
+    policy either.
+  - **Disposition:** under the recommended policy and the query above, **no new pruning
+    index is required** — the existing `(job_id, sequence)` unique index suffices. The
+    final index shape is nonetheless **left open** as part of the §5.2 decision: if the
+    owner selects a different pruning policy or query shape, the matching index must be
+    re-evaluated against real data volumes before the migration is written. No benchmark
+    results exist, so this document makes no optimality claim for any shape.
+- **Decision boundaries (must be preserved):** the **retention policy and any required
+  migration index shape are decided before E1**, because they are part of the `0002`
+  migration DDL and its ADR-006 approval scope (§4.8(4) re-lists any index change). The
+  **pruning task implementation** (in-process periodic task vs operator-run job) may be
+  delivered later — it is implementation, not schema. **Replay-cursor behavior after
+  truncation remains a P4f decision** under §5.8.
 - **Postponement cost:** table growth is unbounded in the interim; P4f replay semantics
   need *some* answer to "what happens when the cursor is gone" (§5.8), so this and §5.8
   should be decided together before P4f.
@@ -1561,15 +1663,66 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
 - **Alternatives:** (A) fixed max_attempts, immediate re-queue; (B) fixed attempts with
   exponential backoff via `deadline`/next-eligible-at; (C) classify errors into
   retryable/non-retryable, then (A) or (B).
-- **Recommendation:** **C + B** — classify at the failure site (embedding/vector
-  unavailability retryable; validation/identity errors not), exponential backoff
-  (e.g. 30s × 2^attempt, capped), `max_attempts = 3`. The backoff mechanism is **already
-  settled and not an alternative here**: it is the dedicated `next_attempt_at` column
-  (§2.8.7, §4.1); reusing `lease_expires_at` for backoff is rejected (Revision 4 removed
-  the obsolete "or reuse of `lease_expires_at` semantics" alternative that earlier
-  revisions left in this section — it contradicted §2.7/§2.8.7 and would reintroduce the
-  recovery-signal/scheduling-signal conflation). What remains open is only the
-  classification list and the backoff constants (BASE, cap) above.
+- **Recommendation:** **C + B** — classify at the failure site, exponential backoff via
+  `next_attempt_at`, `max_attempts = 3` as the normal per-job default. The backoff
+  mechanism is **already settled and not an alternative here**: it is the dedicated
+  `next_attempt_at` column (§2.8.7, §4.1); reusing `lease_expires_at` for backoff is
+  rejected (Revision 4 removed the obsolete "or reuse of `lease_expires_at` semantics"
+  alternative that earlier revisions left in this section — it contradicted §2.7/§2.8.7
+  and would reintroduce the recovery-signal/scheduling-signal conflation). What remains
+  open is the classification list below and the backoff constants (BASE, cap).
+- **Retry classification (refined in Revision 5; a **recommendation requiring owner
+  approval** — it does **not** imply every PostgreSQL error is retryable).**
+  Classification is SQLSTATE-aware at the failure site and is a **whitelist**: an error
+  is retryable *only* if it appears on the retryable list; every other error — including
+  database errors outside the listed SQLSTATE classes — is non-retryable by default
+  (fail-closed: the job terminates with the error recorded, rather than spinning retries
+  on a deterministic fault).
+
+  **Retryable candidates:**
+
+  | Category | Examples | Signal |
+  | --- | --- | --- |
+  | Embedding-service transient failure | provider unavailable, request timeout, transient server error (5xx) | provider error class |
+  | Qdrant transient failure | store unavailable, timeout, transient server error (5xx) | client error class |
+  | Transient PostgreSQL connection failure | pool-acquire timeout, connection reset/closed | SQLSTATE class `08` and driver connection errors |
+  | PostgreSQL serialization failure | concurrent-update conflict | SQLSTATE `40001` |
+  | PostgreSQL deadlock | deadlock detected | SQLSTATE `40P01` |
+  | Other explicitly identified transient infrastructure failures | must be individually enumerated at implementation; never inferred | explicit list only |
+
+  **Non-retryable candidates:**
+
+  | Category | Examples |
+  | --- | --- |
+  | Invalid input | malformed request/command |
+  | Missing or invalid identity | project, repository, or branch not found or invalid |
+  | Deterministic constraint/data errors | SQLSTATE class `23` (constraint violations), class `22` (data exceptions), class `42` (syntax/object) |
+  | Schema incompatibility | schema-gate `schema_incompatible` — fail closed; a retry cannot fix a version mismatch (§4.5) |
+  | Authorization or permission failures | denied operation |
+  | Cancellation | job cancellation is a terminal outcome (§2.9), not a retryable failure |
+  | Deadline exhaustion | `deadline_at` is absolute — see the §2.16 correction and the deadline clarification below |
+
+- **Backoff formula and attempt-number convention (stated precisely).** After the claim
+  that just failed, the re-queue sets `next_attempt_at = now() + min(BASE ×
+  2^(attempt-1), CAP)`, where `attempt` is the **1-based, post-claim value** written by
+  the claim statement (§2.8.2 — the first claim writes `attempt = 1`), so the first
+  retry delay is `BASE × 2^0 = BASE`. The claim predicate (§2.7) admits a `pending` row
+  only when `next_attempt_at IS NULL OR next_attempt_at <= now()`, so the backoff is
+  enforced by the database, not by worker sleep.
+- **`max_attempts = 3` is the normal per-job default** (§4.1 column default; the column
+  permits a per-job override). It bounds *claims* (§2.8.2) — re-queue and recovery never
+  increment it.
+- **BASE and CAP are configurable defaults, not hardcoded constants:** recommended
+  `BASE = 30s`, `CAP = 10m`, each a named settings key with startup validation
+  (`BASE > 0`, `CAP >= BASE`); violating values fail closed at boot.
+- **Role of CAP with per-job attempt overrides:** CAP bounds each *individual* backoff
+  delay regardless of the job's `max_attempts`; a job with a larger `max_attempts`
+  receives the same capped delays — CAP does not scale with `max_attempts` and is never
+  raised to accommodate a longer attempt budget.
+- **The absolute deadline is never extended by retry scheduling.** Backoff only defers
+  `next_attempt_at`; `deadline_at` is an absolute wall-clock bound (§4.1, architecture
+  §8.4) that retry scheduling never moves. A job that reaches its deadline is terminally
+  failed, not re-queued (§2.16, corrected in Revision 5).
 - **Policy invariants this decision must not disturb** (already specified in §2.7,
   §2.8.2, §2.8.3, §2.8.7, §4.1; restated so the §5.4 decision cannot silently reopen
   them): attempt increments **only at claim**; re-queue and recovery never increment;
@@ -1593,10 +1746,23 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   - **Configurability:** every tunable (lease TTL, heartbeat interval, periodic sweeper
     interval, startup sweep on/off) is a named settings key with the §5.5 defaults as
     values; no tunable is hardcoded.
-  - **Validation at startup:** the settings loader rejects invalid relations —
-    heartbeat interval must be meaningfully shorter than the lease TTL (recommended
-    invariant: `heartbeat ≤ lease TTL / 3`), and the sweeper interval must be at least one
-    heartbeat period; violations fail closed at boot rather than degrading recovery.
+  - **Validation at startup (corrected in Revision 5):** the settings loader rejects
+    invalid relations — heartbeat interval must be meaningfully shorter than the lease TTL
+    (recommended invariant: `heartbeat ≤ lease TTL / 3`); violations fail closed at boot
+    rather than degrading recovery. The previously proposed check "the sweeper interval
+    must be at least one heartbeat period" is **removed as a correctness gate**: under
+    strict lease expiry (§2.8.1) with `clock_timestamp()` validity predicates (§2.7) and
+    the fenced `SELECT … FOR UPDATE` chunk-write fence (§2.20), correctness does not
+    depend on the relation between sweeper interval and heartbeat period. A sweeper that
+    runs more often than heartbeats cannot steal a live lease (the lease-validity
+    predicate rejects it); a sweeper that runs less often cannot corrupt state — it only
+    delays recovery of a dead worker's job. Sweeper frequency is therefore an
+    operational recovery-latency knob, not a fencing requirement.
+  - **Operational guard (recommendation, not a correctness requirement):** keep
+    `sweeper_interval ≤ lease_ttl` so that recovery of a dead worker's job begins within
+    one lease period of its expiry, bounding worst-case recovery latency. Exceeding this
+    bound is a startup **warning** (recovery may be slower than the lease period implies),
+    not a fail-closed rejection — it does not affect correctness.
   - **Not an E0 blocker:** §5.5 is therefore **excluded from the E0 owner-decision list**
     (§6.1) and from the §7 pre-implementation decision list; the owner may still override
     the defaults during §7 review, which is an ordinary configuration choice, not a
@@ -1714,7 +1880,7 @@ is authorized by this document.**
 | ID | Task | Depends on | Schema approval? | Acceptance criteria (measurable) |
 | --- | --- | --- | --- | --- |
 | E0 | Owner decisions on §5 items needed before code: coalescing (§5.1), retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12), gate strictness/deploy strategy (§5.13). **Excluded by the §5.5 disposition policy (Revision 4):** lease tunables are validated implementation defaults, not an E0 owner decision — the owner may override the defaults during §7 review, which does not gate E0 | — | No | Each listed item has a recorded owner decision; no recommendation is treated as approved by silence; §5.5 defaults are present as validated settings keys with boot-time relation checks (§5.5) |
-| E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`, §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
+| E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`; retention policy and any required pruning-index shape per §5.2, Revision 5; §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
 | E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3 and obeys the §2.3 contract rules (closed catalog, additive payloads, required/optional split, 4 KB cap); new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
 | E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE; all lease-validity predicates use `clock_timestamp()` (§2.7) | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs **and expired leases with the sweeper disabled (§4.7.6)**, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
 | E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); chunk writes via the §2.20 fenced `SELECT … FOR UPDATE` transaction (no lease renewal inside; admission-fenced, completion-not-fenced linearization per §2.8.1); reclaim cleanup deletes prior chunk rows + id-resolved Qdrant points (§2.8.7); lease tunables from validated settings defaults (§5.5) | E3, E0(§5.4, §5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); chunk-write vs reclaim concurrency test **and the lease-expiry-between-verification-and-commit test (§4.7 item 7)**; in-flight Qdrant batches bounded by the per-batch semaphore (§2.20); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
@@ -1755,9 +1921,10 @@ listed separately in §4.8(2); (5) P4f (F1–F3) requires its own authorization 
 acceptance. **Approving the design does not authorize implementation, the migration, or
 its execution.**
 
-- [ ] Review and accept (or request changes to) this readiness document, **Revision 4**
+- [ ] Review and accept (or request changes to) this readiness document, **Revision 5**
       (including the §9 design-review findings and their resolutions — the Revision 2
-      table, the Revision 3 subsection, and the Revision 4 subsection).
+      table, the Revision 3 subsection, the Revision 4 subsection, and the Revision 5
+      subsection).
 - [ ] Confirm the **one state-machine addition** — `running → pending` retry re-queue
       (§2.5) — as an explicit design decision, including its `src/runs.rs` code change and
       the invariant that no schema CHECK change is required.
@@ -1913,13 +2080,59 @@ Verified against `main` @ `2454d62` at authoring time:
   written or run; no re-indexing or operational cleanup was performed; no
   owner-decision status changed; no recommendation was converted to an approval.
 
+**Revision 5 verification (2026-12-28, baseline `c9da176`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == c9da176`
+  (`docs: resolve final P4e consistency gaps`), clean working tree, no untracked files;
+  `git fetch` confirmed the remote had not advanced. `c9da176` is documentation-only, so
+  all §1/§8 source facts remain valid at the Revision 5 baseline.
+- Source facts re-verified against the code: the worker-count settings key is
+  `INDEXING_WORKERS` (`services/code-memory-rs/src/config.rs` — range-validated 1–64,
+  default 1; `compose.yaml` sets `INDEXING_WORKERS: 1`; `src/indexing.rs` uses
+  `DEFAULT_INDEXING_WORKERS`). `CORE_INDEXING_WORKERS` does not exist anywhere in the
+  repository; the document's use of that name was an error, corrected in §2.7, §2.8.7,
+  §2.20, and annotated in the §9 R3-3 historical record.
+- Retention index re-validation performed against the concrete §5.2 pruning query: the
+  earlier `(job_id, created_at)` recommendation is retracted because the query is
+  run-driven (terminal-status + terminal-completion predicates on `indexing_runs`, join
+  on `job_id`) and carries no event-age predicate; the existing `UNIQUE (job_id,
+  sequence)` index serves the join; `(created_at)` only matches an event-age-driven
+  variant that would contradict policy B. No benchmark exists; no optimality is claimed;
+  the final index shape is left open as part of the §5.2 decision before E1 (§4.8(4)
+  re-lists any index change under ADR-006).
+- Retry-classification refinement checked for consistency with the settled contract:
+  attempt increments only at claim; re-queue/recovery never increment; `max_attempts`
+  bounds claims; backoff via `next_attempt_at`; lease expiry remains exclusively a
+  lease/recovery concern. The §2.16 correction (`deadline_at` exhaustion is terminal and
+  non-retryable) is consistent with the absolute-deadline semantics of §4.1 and
+  architecture §8.4, and with the §5.4 "deadline is never extended" clarification.
+- §5.5 correction checked against the fencing design: with strict expiry (§2.8.1),
+  `clock_timestamp()` predicates (§2.7), and the fenced chunk-write transaction (§2.20),
+  no correctness property depends on the sweeper-interval-to-heartbeat relation; the
+  removed check was a validation heuristic, not a contract. The R4-3 historical record is
+  annotated (not rewritten) so the revision history stays truthful.
+- Cross-section audit performed: §2.7, §2.8, §2.8.7, §2.14, §2.16, §2.20, §4.1, §4.6,
+  §4.8, §5.1–§5.13, §6.1, §7, §9 — no recommendation was converted to an approval;
+  PD-28 remains a recommendation (outbox disposition unchanged); ADR-006 remains
+  operator-authorized with the §4.8 change list; E1's dependency column carries the
+  §5.2 retention/index decision; P4f authorization remains a separate act; synchronous
+  `POST .../index` compatibility remains mandatory. OD-8 (APPROVED), OD-9 (DEFERRED),
+  PD-6, PD-25, MBR-01…MBR-11, and the incremental-indexing §7.6 deletion rule are
+  untouched.
+- Revision 5 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no re-indexing or operational cleanup was performed; no
+  owner-decision status changed; no recommendation was converted to an approval.
+
 ---
 
-## 9. Design-review findings and resolutions (Revision 2; Revision 3 and Revision 4 subsections below)
+## 9. Design-review findings and resolutions (Revision 2; Revision 3, Revision 4, and Revision 5 subsections below)
 
 This section records the owner-review findings (1–4) and concurrency reviews (A–F) of
 Revision 2 — preserved verbatim below — followed by the Revision 3 findings from the
-review of `79dac48` and the Revision 4 findings from the review of `bd11dac`. Nothing
+review of `79dac48`, the Revision 4 findings from the review of `bd11dac`, and the
+Revision 5 findings from the review of `c9da176`. Nothing
 here changes an owner-decision status; every resolution below is a **Recommendation**
 pending the §7 checklist (the Revision 3 fencing decisions and the Revision 4
 linearization semantics are listed there as confirmation items, not open alternatives).
@@ -1951,7 +2164,7 @@ checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknow
 | --- | --- | --- | --- |
 | R3-1 | The chunk-write fence was ambiguous: §2.20 allowed "the same conditional UPDATE **or a fence-check read** within the same transaction", but an unlocked SELECT is not a fencing operation — under READ COMMITTED its predicate is evaluated once with no lock, the INSERT carries no lease predicate, and a sweeper reclaim can commit in between. | §2.20 pins one normative mechanism: a short fenced transaction — `SELECT … FOR UPDATE` on the job row, lease verified **under the row lock** (`status`, `worker_id`, `lease_epoch`, `lease_expires_at > clock_timestamp()`), `INSERT INTO code_chunks` while holding the lock, prompt commit; rollback/abandon on any failed check. The lock — not the read — is the fence: a reclaim UPDATE blocks until commit. §2.14 gains the chunk-persist transaction row and the reclaim-vs-chunk-write race row; §4.3 confirms the mechanism holds the lock only across a database write; §4.7.7 adds the concurrency test. A guarded-CTE single-statement variant is noted as an equivalent implementation detail. The chunk transaction deliberately does **not** renew the lease. | Bounded residual: a lease expiring *mid-INSERT* (before COMMIT) is handled by reclaim cleanup per §2.8.7, not prevented — recorded, accepted. |
 | R3-2 | Lease-expiration semantics were ambiguous: the text read as "a lease is valid until the sweeper reclaims it", which would let a stale worker keep writing between expiry and sweep — correctness would depend on sweeper liveness. | **Strict expiry chosen** (§2.8.1): ownership is void the instant `lease_expires_at` passes, independent of the sweeper. Every worker write (renewal, progress, heartbeat, terminal, re-queue) carries `lease_expires_at > clock_timestamp()` (§2.5 invariant 1, §2.7, §2.8.3); an expired lease cannot be renewed by its former owner; the sweeper's role is recovery *latency*, not safety. Reclaimer-based expiry explicitly rejected. All lease-validity time comparisons use `clock_timestamp()` (real time), not `now()` (transaction-start), so a transaction starting before expiry cannot commit with stale-timestamp validity (§2.7); `next_attempt_at` eligibility and `started_at` deliberately keep `now()` (scheduling/observability, not validity). §2.8.5 distinguishes generation fencing (`lease_epoch`) from expiry fencing (the validity predicate) — both are required. | None on the PostgreSQL side. Lease TTL (120s) / heartbeat (30s) / sweeper interval (30s) remain tunables open in §5.5; the *semantics* are decided and listed in §7 for confirmation. |
-| R3-3 | The Qdrant side-effect boundary was underspecified: how many stale upserts can land after reclaim cleanup, in what order persistence/embed/upsert run, and whether a pre-upsert lease re-check is needed. | §2.8.7 + §2.20 specify: fixed per-batch order **fenced chunk-persist transaction → embed (no lock) → Qdrant upsert** (the lease check cannot be transactional with the upsert — different systems); the in-flight window is bounded per worker task by the existing per-batch semaphore (recommended default 1 in flight; generally batch concurrency × `CORE_INDEXING_WORKERS`); cleanup resolves point ids from PostgreSQL-recorded `code_chunks.id` rows *before* deleting rows, never by scanning Qdrant; an **optional** pre-upsert lease re-check narrows the late-landing window but does not close it and correctness does not depend on it; residual orphans (stale upsert landing after cleanup, or crash between row-delete and point-delete) satisfy the §7.6 three-condition rule and are deferred to Stage 1 reconciliation. | Acknowledged residual (owner confirmation, §7): P4e claims precise, bounded, identifiable Qdrant effects — **not** complete Qdrant fencing. No `lease_epoch`/`run_id` added to the Qdrant payload (OD-9 and the vector contract untouched); Stage 1 reconciliation not implemented in P4e. |
+| R3-3 | The Qdrant side-effect boundary was underspecified: how many stale upserts can land after reclaim cleanup, in what order persistence/embed/upsert run, and whether a pre-upsert lease re-check is needed. | §2.8.7 + §2.20 specify: fixed per-batch order **fenced chunk-persist transaction → embed (no lock) → Qdrant upsert** (the lease check cannot be transactional with the upsert — different systems); the in-flight window is bounded per worker task by the existing per-batch semaphore (recommended default 1 in flight; generally batch concurrency × `INDEXING_WORKERS` — key name corrected in Revision 5; originally recorded as `CORE_INDEXING_WORKERS`); cleanup resolves point ids from PostgreSQL-recorded `code_chunks.id` rows *before* deleting rows, never by scanning Qdrant; an **optional** pre-upsert lease re-check narrows the late-landing window but does not close it and correctness does not depend on it; residual orphans (stale upsert landing after cleanup, or crash between row-delete and point-delete) satisfy the §7.6 three-condition rule and are deferred to Stage 1 reconciliation. | Acknowledged residual (owner confirmation, §7): P4e claims precise, bounded, identifiable Qdrant effects — **not** complete Qdrant fencing. No `lease_epoch`/`run_id` added to the Qdrant payload (OD-9 and the vector contract untouched); Stage 1 reconciliation not implemented in P4e. |
 | R3-4 | The event `schema_version` contract was vague: §2.3 said payload additions "bump the minor interpretation" although no minor version exists, leaving additive-vs-breaking evolution and unknown-value handling implicit. | §2.3 states the precise contract: `schema_version` is a **single integer** starting at 1 with **no minor component, deliberately absent**; **additive optional fields do not change it** and readers MUST ignore unrecognized optional fields; **removal, renaming, or reinterpretation requires a version bump** and readers MUST skip (never fail on) events with a higher-than-implemented version; unknown `event_type` values are skipped, never failed on; the version is transport-independent (no field beyond `schema_version`). §4.7.8 adds the reader-behavior tests; E2 acceptance references the contract. | None identified. |
 | R3-5 | Cancellation's fencing authority was implicit: two paths can commit terminal `cancelled` (worker-driven at a batch boundary; request-handler directly), and it was unclear whether both are lease-fenced. | §2.9 clarifies: the worker-driven path is fully lease-fenced (same predicate as all worker writes, §2.8.3); the request-handler path is **not** lease-fenced — it is authorized by the authenticated cancel request — and is safe because terminal-wins plus the conditional status check guarantee at most one terminal outcome per run. Both paths converge on the same §5.6 invariant; the difference is only which authority admits the write. | None identified. |
 
@@ -1961,9 +2174,20 @@ checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknow
 | --- | --- | --- | --- |
 | R4-1 | The strict-expiry / chunk-transaction boundary was not linearized precisely: the document acknowledged expiry can occur mid-INSERT but did not state *when* the lease-validity decision is made, whether a transaction admitted under a valid lease may commit after expiry, what the sweeper can do in that window, or what happens immediately after such a commit. Any wording implying PostgreSQL re-evaluates the lease at COMMIT would be false — no such mechanism exists. | Linearization semantics specified (§2.8.1 "Linearization semantics of strict expiry", §2.20 "Linearization point of the chunk-write fence"): the decision is made at the **statement-execution instant** — the locked verification point (step 2) for chunk writes. Admission is fenced, completion is not: a transaction admitted while the lease is valid may commit after `lease_expires_at` passes, and that is *not* a strict-expiry violation. The sweeper cannot interleave (its reclaim UPDATE blocks on the row lock until commit). Immediately after such a commit the former worker's **next** write fails the validity predicate, so nothing further is admitted on the expired lease; the late-committed chunk rows are attributable to the interrupted attempt and are deleted by the reclaim cleanup (§2.8.7). The existing cleanup is **sufficient** — no design change required. §2.14 gains the "chunk persist vs lease expiry between verification and COMMIT" race row; §4.7 item 7 gains the four-point expiry-between-verification-and-commit test (admitted-transaction commits; post-expiry admission rejected; sweeper blocks on the lock; cleanup leaves no rows of the interrupted attempt). | None on the PostgreSQL side. The Qdrant residual (in-flight upsert landing after cleanup, §2.8.7 window 1) is unchanged and still deferred to Stage 1. |
 | R4-2 | §5.4 still carried the obsolete alternative "requires either a `next_attempt_at` column or reuse of `lease_expires_at` semantics", contradicting §2.7/§2.8.7/§4.1 where `next_attempt_at` is the dedicated, already-selected mechanism and lease-column reuse is explicitly rejected. | §5.4 rewritten: the backoff mechanism is settled (`next_attempt_at`); only the retry classification list and backoff constants remain open. A "policy invariants this decision must not disturb" list restates the settled contract (increment only at claim; re-queue/recovery never increment; `max_attempts` bounds claims; explicit classification; backoff via `next_attempt_at`; lease expiry is exclusively a lease/recovery concern) so the §5.4 decision cannot silently reopen it. No open retry choice was converted into an approval. | The retry classification list and backoff constants remain an open E0/§5.4 owner decision. |
-| R4-3 | The §5.5 lease-tunables gate was internally inconsistent: §5.5 said tunables "can be decided at implementation time", §7 listed "§5.5 lease defaults" among decisions needed before implementation, E0 did not list §5.5, and E4 depended on E0(§5.4–§5.6) which spans §5.5. | One policy chosen and documented consistently (§5.5 "Disposition policy", §6.1 E0/E4, §7): the proposed defaults (120s/30s/30s) are **validated implementation defaults, not owner decisions** — every tunable is a named settings key; startup validation rejects invalid relations (heartbeat ≤ lease TTL / 3; sweeper interval ≥ one heartbeat period) and fails closed; §5.5 is excluded from the E0 list and from the §7 pre-implementation decision list; E4 consumes the defaults. No owner approval was invented. §7 also now states explicitly that the five authorization acts (design confirmation; implementation authorization; ADR-006 migration authorization; operational migration execution; P4f authorization) are distinct and none follows from another — including an added separate checklist item for operational migration execution. | None. |
+| R4-3 | The §5.5 lease-tunables gate was internally inconsistent: §5.5 said tunables "can be decided at implementation time", §7 listed "§5.5 lease defaults" among decisions needed before implementation, E0 did not list §5.5, and E4 depended on E0(§5.4–§5.6) which spans §5.5. | One policy chosen and documented consistently (§5.5 "Disposition policy", §6.1 E0/E4, §7): the proposed defaults (120s/30s/30s) are **validated implementation defaults, not owner decisions** — every tunable is a named settings key; startup validation rejects invalid relations (heartbeat ≤ lease TTL / 3; sweeper interval ≥ one heartbeat period) and fails closed; §5.5 is excluded from the E0 list and from the §7 pre-implementation decision list; E4 consumes the defaults. No owner approval was invented. §7 also now states explicitly that the five authorization acts (design confirmation; implementation authorization; ADR-006 migration authorization; operational migration execution; P4f authorization) are distinct and none follows from another — including an added separate checklist item for operational migration execution. **[Superseded in part in Revision 5 — the "sweeper interval ≥ one heartbeat period" startup check was removed as a correctness gate; sweeper frequency is now an operational recovery-latency knob with a ≤ lease_ttl warning, not a fencing requirement. See R5-5 in the Revision 5 findings below; the rest of this row stands.]** | None. |
 | R4-4 | Full-document consistency audit requested alongside R4-1…R4-3. | Audit performed and recorded in §8 (Revision 4 verification): strict-expiry wording; all lease-validity predicates and `clock_timestamp()` vs `now()` usage; chunk-write lock/transaction boundaries; Qdrant in-flight limitation (not weakened); retry/attempt semantics; event versioning; cancellation authority; outbox disposition; migration/schema-gate deployment order; E0–E7 dependencies; §7 checklist. | None beyond R4-5. |
 | R4-5 | The audit found a gating gap: §5.10 (REST route naming) states the OpenAPI/canonical contract must agree before the REST implementation commits because route names become wire contract, yet §5.10 was absent from both the E6 dependency column and the §7 pre-implementation decision list — E6 could in principle start with the route naming undecided. | §5.10 made an explicit gate on E6 (dependency column) and added to the §7 decide-list, with the §5.8–§5.11 deferral parenthetical corrected to carve out §5.10 alongside §5.8. Not an E0 blocker; no owner decision was invented — §5.10 remains **open** with its existing recommendation. | None. |
+
+### Revision 5 findings (2026-12-28, review of `c9da176`)
+
+| # | Finding | Resolution (section) | Remaining limitation |
+| --- | --- | --- | --- |
+| R5-1 | The document referenced a worker-count settings key `CORE_INDEXING_WORKERS` that does not exist in the repository. The actual, existing key is `INDEXING_WORKERS` (`services/code-memory-rs/src/config.rs` — range-validated 1–64, default 1; `compose.yaml` sets `INDEXING_WORKERS: 1`; `src/indexing.rs` falls back to `DEFAULT_INDEXING_WORKERS`). P4e reuses the existing key and introduces no new worker-count key. | §2.7, §2.8.7, §2.20 corrected to `INDEXING_WORKERS`; the §9 R3-3 historical record is annotated inline (key corrected in Revision 5; originally recorded as `CORE_INDEXING_WORKERS`) rather than rewritten, so the revision history stays truthful. The proposed `CORE_JOB_LEASE_SECONDS` / `CORE_JOB_HEARTBEAT_SECONDS` keys are untouched — they are *proposed new* settings keys for §5.5 tunables, not claims about existing keys. | None; verified against source at the Revision 5 baseline. |
+| R5-2 | The §5.2 retention index recommendation ("recommended `(job_id, created_at)`") was made without a defined pruning query and does not match the query the recommended policy actually implies. | §5.2 now specifies the concrete bounded-batch pruning query (eligibility anchored at the run's terminal completion time, non-terminal event classes only) and re-evaluates the index against it: the query is **run-driven** and carries no event-age predicate, so `(job_id, created_at)` is **retracted** (neither column matches the access path); `(created_at)` only matches an event-age-driven variant that would contradict policy B; the existing `UNIQUE (job_id, sequence)` index serves the join; **no new pruning index is required** under the recommended policy. The final index shape is left **open** as part of the §5.2 decision before E1 (any index change is re-listed under ADR-006, §4.8(4)). §4.1, §4.6, and the §6.1 E1 dependency column updated accordingly. No benchmark exists; no optimality is claimed. | The index shape remains open with the §5.2 decision; if the owner picks a different policy/query shape, the matching index must be re-evaluated against real data before the migration is written. |
+| R5-3 | The §5.4 retry classification was open but underspecified: it did not state which PostgreSQL error classes are retryable, the exact backoff formula and attempt-number convention, or how BASE/CAP relate to per-job `max_attempts` overrides. | §5.4 refined (still a **recommendation requiring owner approval**): SQLSTATE-aware **whitelist** classification — retryable candidates are embedding/Qdrant transient failures, connection-level PostgreSQL failures (SQLSTATE class `08`), serialization failure (`40001`), deadlock (`40P01`), and other explicitly enumerated transient infrastructure failures; non-retryable candidates are invalid input, missing/invalid identity, deterministic constraint/data errors (classes `23`/`22`/`42`), `schema_incompatible`, authorization failures, cancellation, and deadline exhaustion; unclassified errors are non-retryable by default (fail closed). Backoff stated precisely: `next_attempt_at = now() + min(BASE × 2^(attempt-1), CAP)` with the 1-based post-claim attempt convention; `max_attempts = 3` as the normal per-job default with per-row override; `BASE = 30s`, `CAP = 10m` as configurable validated defaults (`BASE > 0`, `CAP ≥ BASE`); CAP bounds each individual delay and does not scale with `max_attempts`; `deadline_at` is never extended. §2.8.7 cross-reference updated. | The classification list and constants remain an open E0/§5.4 owner decision; nothing here approves them. |
+| R5-4 | §2.16 stated that `deadline_at` expiry is "classified as a retryable timeout when attempts remain", contradicting the absolute-deadline semantics of §4.1 and architecture §8.4 — a job that has reached its absolute deadline cannot complete within it, so re-queueing cannot help. | §2.16 corrected: `deadline_at` exhaustion is **terminal and non-retryable**, committed regardless of attempts remaining; retry scheduling never extends `deadline_at`. The correction is consistent with the §5.4 "deadline is never extended" clarification and with the §5.4 non-retryable candidate list; transient *per-attempt* timeouts remain retryable candidates under the §5.4 whitelist. | None; the correction only removes a contradiction. |
+| R5-5 | The §5.5 startup validation required "the sweeper interval must be at least one heartbeat period" and failed closed on violation, presenting an operational heuristic as a correctness requirement. Under strict expiry + fencing, no correctness property depends on that relation. | §5.5 corrected: the check is **removed as a correctness gate**. With strict lease expiry (§2.8.1), `clock_timestamp()` predicates (§2.7), and the fenced chunk-write transaction (§2.20), a faster sweeper cannot steal a live lease and a slower sweeper cannot corrupt state — it only delays recovery. The recommended invariant `sweeper_interval ≤ lease_ttl` is retained **only as an operational recovery-latency guard** (a startup warning, not a fail-closed rejection). The 120s/30s/30s defaults, the startup sweep, and `heartbeat ≤ lease TTL / 3` are unchanged. The §9 R4-3 historical record is annotated (superseded in part; see R5-5) rather than rewritten. | None; this narrows a validation rule without touching the contract. |
+| R5-6 | Full-document consistency audit requested alongside R5-1…R5-5. | Audit performed and recorded in §8 (Revision 5 verification): §2.7, §2.8, §2.8.7, §2.14, §2.16, §2.20, §4.1, §4.6, §4.8, §5.1–§5.13, §6.1, §7, §9 — no recommendation was converted to an approval; PD-28 remains a recommendation; ADR-006 remains operator-authorized with the §4.8 change list; E1's dependency column carries the §5.2 retention/index decision; P4f authorization remains a separate act; synchronous `POST .../index` compatibility remains mandatory; the §7 checklist now references Revision 5. OD-8 (APPROVED), OD-9 (DEFERRED), PD-6, PD-25, MBR-01…MBR-11, and the incremental-indexing §7.6 deletion rule are untouched. | None. |
 
 ---
 
