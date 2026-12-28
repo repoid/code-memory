@@ -121,6 +121,33 @@ Baseline re-verified at revision time: git `main` @ `2479d4c`
 `HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
 owner-decision status changed; no recommendation became approved. The correction is
 recorded in §8 (Revision 7 verification entry).
+**Revision 8:** 2026-12-28 — documentation-only refinement of the **E0-1 recommendation**
+(§5.1), making the Option B proposal precise enough for an explicit owner decision.
+**E0-1 remains OPEN; nothing is approved.** The refined policy states: scope (only
+`JobProgress` is coalescible; all catalogued lifecycle/recovery/cancellation/terminal
+events are never coalesced; future types require explicit classification); rate semantics
+(**maximum** one emitted `JobProgress` per job per second — a maximum rate, not a minimum
+frequency; suppressed reports superseded by latest cumulative counters); persistence and
+sequence semantics (producer-side suppression only — emitted events are never overwritten
+or deleted; sequences allocated only for emitted events; gapless allocation ≠ gapless
+retained storage); counter semantics (§2.10 preserved — counters update in the same
+transaction as the emitted event and may be briefly stale between emissions; the run row
+remains authoritative; no independent counter-write path without separate justification
+and owner decision); terminal semantics (no mandatory final flush; final counters commit
+consistently with the terminal transition; terminal events never delayed or suppressed;
+no new payload contract); and a rate-enforcement analysis distinguishing a **process-local
+throttle** (weak — cannot hold the bound across worker restart, lease recovery, or retry)
+from a **lock-scoped durable check** under the existing job-row lock (strong — strict
+per-job bound, enforced with the already-proposed §4.1 `job_events.created_at`/
+`event_type`, **no new column, index, or migration**). Remaining owner choices are listed
+in §5.1: accept the 1/s maximum rate; whether the bound must hold across restarts
+(weak vs strong enforcement); accept the brief counter staleness. §2.3 and §2.10 aligned;
+the architecture document is **not** modified and its §6.6 questions remain unresolved.
+Baseline re-verified at revision time: git `main` @ `965c3a9`
+(`docs: correct P4e baseline schema attribution`), clean working tree, `HEAD ==
+origin/main`. No Rust source, Python source, migration, schema, infra, or owner-decision
+status changed; no recommendation became approved; E0 is not complete and E1/E3/E4 are
+not authorized. The refinement is recorded in §8 (Revision 8 verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -347,7 +374,7 @@ declared or trivially additive at implementation time.
 | --- | --- | --- |
 | `JobSubmitted` | durable | Submission accepted (new run row committed) |
 | `JobStarted` | durable | Attempt claimed the job under a lease |
-| `JobProgress` | coalescible (open, §5.1) | Worker reports file/chunk/vector counters |
+| `JobProgress` | coalescible **only under the open E0-1 decision** (§5.1, refined Revision 8); no other catalog type is coalescible and future types require explicit classification | Worker reports file/chunk/vector counters |
 | `JobAttemptFailed` | durable | An attempt failed and a retry will follow |
 | `JobRecovered` | durable | An expired lease was reclaimed by recovery |
 | `JobSucceeded` | durable (terminal) | Terminal success committed |
@@ -904,7 +931,10 @@ row (`files_indexed`, `chunks_total` already exist) are updated in the same tran
 as the `JobProgress` event (§2.14). A client that never subscribes can still poll run
 state and get accurate counters — this satisfies plan §5.4.1 "observable through the same
 operational surface". Whether `JobProgress` events may be coalesced (drop intermediate
-rows, keep the latest counters) is **open** (§5.1).
+rows, keep the latest counters) is **open** (§5.1); under the refined §5.1 recommendation
+(still unapproved), counters are updated only with an *emitted* event and may therefore
+be **briefly stale between emitted events** — the durable run row remains authoritative
+for the latest committed counters, and no independent counter-write path exists.
 
 ### 2.11 Event sequence numbers and ordering (§2 topic 11)
 
@@ -1633,9 +1663,83 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   decision to emit (gapless allocation — the worker simply emits less often); clients can detect
   skipped updates only via counters, not sequences. **C:** smallest table; cost:
   "skipped" is invisible and sequence semantics get subtle.
-- **Recommendation:** **B** — coalesce at the producer by emitting `JobProgress` at a
-  bounded rate (≤1/second per job) while keeping every *emitted* event durable and
-  gap-sequenced. Preserves all §6.5 invariants.
+- **Recommendation (refined in Revision 8; still OPEN — a refined recommendation, not an
+  approval):** **B** — producer-side coalescing of `JobProgress` only, while keeping every
+  *emitted* event durable and gap-sequenced. Preserves all §6.5 invariants. The policy,
+  stated precisely for an explicit owner decision:
+
+  - **Scope.** Only `JobProgress` in the current catalog (§2.3) is coalescible. All
+    catalogued lifecycle, recovery, cancellation, and terminal events (`JobSubmitted`,
+    `JobStarted`, `JobAttemptFailed`, `JobRecovered`, `JobCancelRequested`,
+    `JobSucceeded`, `JobFailed`, `JobCancelled`) remain durable and are **never**
+    coalesced. **Future event types require explicit classification** before they could
+    ever be coalescible; a new type is never automatically coalescible (this mirrors the
+    §5.2 fail-safe allowlist principle).
+  - **Rate semantics.** **Maximum one emitted `JobProgress` event per job per second.**
+    This is a **maximum rate, not a minimum emission frequency**: the worker is never
+    required to emit artificially when progress has not meaningfully changed, and quiet
+    periods emit nothing. Suppressed intermediate progress reports are superseded by the
+    latest **cumulative** counters — coalescing never loses information that the run row
+    does not already carry.
+  - **Persistence and sequence semantics.** Coalescing is **producer-side suppression
+    only**: previously emitted events are never overwritten or deleted as a coalescing
+    mechanism (that would be option C's territory, and it is rejected here). Every
+    emitted event is durably inserted; sequence numbers are allocated **only for events
+    actually emitted** (§2.11), so allocation stays gapless and monotonic and the
+    existing transaction/fencing guarantees (§2.14) are untouched. Gapless *allocation*
+    remains distinct from gapless *retained storage*: retention pruning (§5.2) may still
+    truncate a stored prefix, surfaced via `earliest_retained_sequence` (§2.11) —
+    coalescing changes neither.
+  - **Counter semantics.** The §2.10 recommendation is preserved: run counters
+    (`files_indexed`, `chunks_total`) are updated **in the same transaction as the
+    emitted `JobProgress` event**. Consequence, stated explicitly: **counters can be
+    briefly stale between emitted events** (at most one rate-window of work is not yet
+    reflected), and the **durable run row remains authoritative** for the latest
+    committed counters. No independent counter-write path (counter UPDATE without an
+    event) is introduced without a separate design justification and owner decision.
+  - **Terminal semantics.** There is **no mandatory final `JobProgress` flush**. Final
+    run counters must be committed consistently with the terminal transition (the
+    terminal transaction may carry the final counter values as it does today). Terminal
+    events remain durable and are never delayed or suppressed by progress coalescing.
+    No new terminal-event payload contract is invented (§2.3 contract rules apply
+    unchanged).
+  - **Rate enforcement across the worker lifecycle.** The stated bound must be analyzed
+    against worker restart, lease recovery, and retry, because the throttle's natural
+    implementation is **process-local** (a last-emission timestamp in the worker task):
+
+    - **Process-local throttle (weak form).** Zero extra queries, but the guarantee is
+      per *process*, not per *job*. After a worker restart, a lease-recovery reclaim
+      (§2.8.6), or a retry re-queue, the new attempt has no memory of the previous
+      attempt's last emission and may emit `JobProgress` immediately — so
+      "≤1 emitted `JobProgress` per job per second" can be **temporarily violated across
+      attempt boundaries**. It also cannot be enforced across two different workers
+      processing the same job sequentially.
+    - **Lock-scoped durable check (strong form, no schema change).** The progress
+      transaction already holds the job-row lock for sequence allocation (§2.11:
+      `SELECT last_sequence + 1 … FOR UPDATE`). Inside that same locked transaction, the
+      worker may check the job's most recent emitted `JobProgress` — e.g.
+      `SELECT created_at FROM job_events WHERE job_id = $j AND event_type = 'JobProgress'
+      ORDER BY sequence DESC LIMIT 1` — using the server-side `created_at` (no client
+      clock skew) and skipping the insert (and its counter update) if the window has not
+      elapsed. The per-job backward scan is served by the `UNIQUE (job_id, sequence)`
+      index and is bounded: lifecycle events between progress events are few per the
+      small catalog. Because the check runs under the same row lock as allocation, two
+      concurrent progress transactions cannot both pass within the window. Fencing is
+      unaffected: a stale worker's fenced write fails regardless (§2.8.3). **No new
+      column, index, or migration is required** — `job_events.created_at` and
+      `event_type` are already in the proposed §4.1 schema.
+    - **Limitation, stated honestly.** A process-local throttle **cannot guarantee** the
+      per-job bound across restart/recovery/retry; only the lock-scoped check can. The
+      document does not claim a guarantee the weak form does not provide. Choosing the
+      weak form means accepting documented bound violations at attempt boundaries in
+      exchange for zero extra queries per progress report; choosing the strong form means
+      one extra indexed read per progress report attempt.
+  - **Remaining owner choices for E0-1** (all still open): (1) whether the proposed
+    maximum rate (1 emitted `JobProgress` per job per second) is accepted; (2) whether
+    the rate guarantee must hold **across worker restarts/recovery/retries** — i.e.
+    process-local throttle (weak, violations at attempt boundaries) vs the lock-scoped
+    durable check (strong, strict per-job bound, no schema change); (3) whether the
+    proposed brief counter staleness between emitted events is acceptable.
 - **Postponement cost:** schema is unaffected either way; but worker reporting code and
   retention sizing cannot be finalized, so this should be decided **before** P4e worker
   implementation starts.
@@ -2352,6 +2456,49 @@ Verified against `main` @ `2454d62` at authoring time:
   written or run; no E-task, migration, infrastructure, or P4f work was started; no
   owner-decision status changed (PD-6, PD-25, PD-26…PD-29, MBR-01…MBR-11, OD-8
   APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6 deletion rule untouched).
+
+**Revision 8 verification (2026-12-28, baseline `965c3a9`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == 965c3a9`
+  (`docs: correct P4e baseline schema attribution`), clean working tree; `git fetch`
+  confirmed the remote had not advanced.
+- §5.1 refined: the Option B recommendation is now stated precisely — coalescing scope
+  (`JobProgress` only; future types require explicit classification), rate semantics
+  (maximum 1 emitted `JobProgress` per job per second; not a minimum frequency; no
+  artificial emission; suppressed reports superseded by latest cumulative counters),
+  persistence/sequence semantics (producer-side suppression only; emitted events never
+  overwritten or deleted; sequences allocated only for emitted events; gapless allocation
+  distinct from gapless retained storage), counter semantics (§2.10 same-transaction
+  update preserved; brief staleness stated; run row authoritative; no independent
+  counter-write path without separate justification and owner decision), terminal
+  semantics (no mandatory final flush; terminal events never delayed or suppressed; no
+  new payload contract).
+- Rate-enforcement analysis added: a process-local throttle is per-process and **cannot
+  guarantee** the per-job bound across worker restart, lease-recovery reclaim, or retry
+  re-queue (the new attempt may emit immediately); the lock-scoped durable check inside
+  the existing sequence-allocation transaction (§2.11 job-row lock) **can** guarantee it
+  with no schema change, using the already-proposed §4.1 `job_events.created_at`
+  (server-side, no clock skew) and `event_type`, scanned per job under
+  `UNIQUE (job_id, sequence)`. The limitation of the weak form is documented rather than
+  papered over; no column, index, or migration is added under either form.
+- Consistency review: §2.3 catalog row for `JobProgress` now marks coalescibility as
+  conditional on the open E0-1 decision with explicit future-type classification; §2.10
+  states the brief-staleness consequence and the no-independent-counter-path rule; §2.11,
+  §2.14, §2.15, §2.16, §5.2, and §6.1 (E0/E3/E4) required no changes — the refined §5.1
+  is consistent with gapless allocation, same-transaction event/counter commits, bounded
+  queues, and the E0 gating of E3/E4. The architecture document was **read only**; its
+  §6.5 invariants are preserved and its §6.6 questions remain unresolved (not
+  reinterpreted as decisions).
+- **E0-1 remains OPEN.** The refinement is a recommendation, not an approval; no
+  recommendation became approved; E0 is not complete; E1/E3/E4/P4f are not authorized.
+  Remaining owner choices (recorded in §5.1): accept the 1/s maximum rate; weak vs strong
+  rate enforcement across restarts; accept brief counter staleness.
+- Revision 8 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
+  MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6
+  deletion rule untouched).
 
 ---
 
