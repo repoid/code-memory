@@ -249,6 +249,37 @@ tree, `HEAD == origin/main`. No Rust source, Python source, migration, schema, i
 owner-decision status changed; no recommendation became approved; E0 is not complete and
 E1/E3/E4/P4f are not authorized. The correction is recorded in §8 (Revision 11
 verification entry).
+**Revision 12:** 2026-12-28 — **E0-1 owner decision recorded.** The repository owner
+**explicitly approved** the exact §5.1 recommendation (approval obtained directly from
+the owner before this record was written; no approval was inferred from this document or
+from any prior recommendation). Recorded decisions: (1) **Policy B** — producer-side
+suppression of `JobProgress` only, maximum one emitted `JobProgress` per job per second;
+(2) **strong lock-scoped durable rate enforcement** — job-row lock acquired before the
+rate check, predicate evaluated and `created_at` written with `clock_timestamp()` after
+lock acquisition, fencing/sequence/heartbeat guarantees preserved, no client clocks or
+process-local throttles as enforcement authority; (3) **documented counter-staleness
+behavior accepted** — no strict maximum staleness duration, run row authoritative,
+worker-driven terminal transition commits final cumulative counters atomically with
+terminal state and terminal event, no mandatory final flush. **E0-1 is therefore decided**
+— recorded as an explicit decision record at the end of §5.1. The other seven E0
+decisions (§5.2 retention, §5.3 payload cap, §5.4 retry policy, §5.6 cancellation race,
+§5.7 idempotency scope, §5.12 outbox disposition, §5.13 gate strictness/deploy strategy)
+remain **open** and **E0 is not complete**. This is a design decision only: it adds no
+implementation authorization, no task (E1–E7), no migration or migration execution, no
+schema/index change, no ADR-006 action, and no P4f work. The Revision 11 performance
+qualifications are preserved unchanged — strong-enforcement correctness is independent of
+query performance, the existing `UNIQUE (job_id, sequence)` scan cost is not benchmarked,
+Policy B bounds the progress-event **emission rate** and not the total event-table size,
+the E0-5 repeated-cancellation semantics and the §5.4 per-job attempt budget remain
+undecided, and no future index is selected. Historical Revision 8–11 records are preserved
+verbatim; their "E0-1 remains OPEN / nothing is approved" statements were accurate at
+those revision dates. Baseline re-verified at revision time: git `main` @ `910369e`
+(`docs: qualify P4e E0-1 conditional scan bound (Revision 11, still open)`), clean working
+tree, `HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
+other owner-decision status changed; E0 is not complete and E1–E7/P4f are not authorized.
+The decision is recorded in §5.1 (decision record; §2.3, §2.10, §2.14, §4.1, §5 intro,
+§6.1 E0 row, and §7 checklist status lines updated) and verified in §8 (Revision 12
+verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -475,7 +506,7 @@ declared or trivially additive at implementation time.
 | --- | --- | --- |
 | `JobSubmitted` | durable | Submission accepted (new run row committed) |
 | `JobStarted` | durable | Attempt claimed the job under a lease |
-| `JobProgress` | coalescible **only under the open E0-1 decision** (§5.1, refined Revision 8); no other catalog type is coalescible and future types require explicit classification | Worker reports file/chunk/vector counters |
+| `JobProgress` | coalescible **as approved by the E0-1 owner decision (2026-12-28, §5.1)**; no other catalog type is coalescible and future types require explicit classification | Worker reports file/chunk/vector counters |
 | `JobAttemptFailed` | durable | An attempt failed and a retry will follow |
 | `JobRecovered` | durable | An expired lease was reclaimed by recovery |
 | `JobSucceeded` | durable (terminal) | Terminal success committed |
@@ -1045,7 +1076,7 @@ row (`files_indexed`, `chunks_total` already exist) are updated in the same tran
 as the `JobProgress` event (§2.14). A client that never subscribes can still poll run
 state and get accurate counters — this satisfies plan §5.4.1 "observable through the same
 operational surface". Whether `JobProgress` events may be coalesced is **open** (§5.1);
-under the refined §5.1 recommendation (still unapproved), counters are committed **only
+under the §5.1 policy (approved by the E0-1 owner decision, 2026-12-28), counters are committed **only
 in transactions that also emit a catalog event** (an emitted `JobProgress` or a terminal
 event), and may therefore be **stale between emitted events** — no strict maximum
 staleness duration is claimed; §5.1 distinguishes rate-limit suppression, reporting
@@ -1140,7 +1171,7 @@ committed state cannot lose its events.
 | --- | --- |
 | Submit | INSERT run (`pending`) + `JobSubmitted` event |
 | Claim | Conditional UPDATE (`pending → running`, lease) + `JobStarted` event |
-| Progress | UPDATE counters + `JobProgress` event + heartbeat columns (under the open §5.1 coalescing recommendation, suppression skips the event INSERT and the counter UPDATE but **never** the heartbeat UPDATE — §5.1) |
+| Progress | UPDATE counters + `JobProgress` event + heartbeat columns (under the approved §5.1 coalescing policy (E0-1, 2026-12-28), suppression skips the event INSERT and the counter UPDATE but **never** the heartbeat UPDATE — §5.1) |
 | Chunk persist | Fenced `SELECT … FOR UPDATE` lease verification + `INSERT INTO code_chunks` — one short transaction, **no lease renewal** (§2.20) |
 | Retry re-queue | UPDATE (`running → pending`) + `JobAttemptFailed` event |
 | Recovery | UPDATE (`running → pending`/`failed`) + `JobRecovered` event |
@@ -1507,7 +1538,7 @@ All DDL is additive. PostgreSQL dialect; UUIDv7 application-generated (ADR-003).
 | `occurred_at` | `timestamptz` NOT NULL | |
 | `payload` | `jsonb` NOT NULL DEFAULT '{}' | Progress/trace data; size-bounded (§5.3) |
 | `traceparent` | `varchar(255)` NULL | |
-| `created_at` | `timestamptz` NOT NULL | Insert time; the §5.2 pruning query is run-driven and carries no `created_at` predicate. **Revision 9 contract note:** for the open E0-1 rate-limit path, `created_at` must be written with `clock_timestamp()` evaluated under the job-row lock — never `now()`/`transaction_timestamp()` (§5.1). This refines how the proposed column is populated; it is not a schema change and authorizes no migration |
+| `created_at` | `timestamptz` NOT NULL | Insert time; the §5.2 pruning query is run-driven and carries no `created_at` predicate. **Revision 9 contract note:** for the E0-1 rate-limit path (policy approved 2026-12-28, §5.1), `created_at` must be written with `clock_timestamp()` evaluated under the job-row lock — never `now()`/`transaction_timestamp()` (§5.1). This refines how the proposed column is populated; it is not a schema change and authorizes no migration |
 
 Constraints and indexes:
 
@@ -1768,10 +1799,13 @@ No migration file exists, and no database was touched, in producing this documen
 
 ## 5. Phase 5 — Unresolved decisions
 
-None of these is decided by this document. Each entry lists alternatives, trade-offs, the
-author's recommendation, and the cost of postponing. **Recommendations are not approvals.**
+None of these is decided by this document — **exception: §5.1 (E0-1) was decided by
+explicit owner approval on 2026-12-28 and is recorded as a decision record at the end of
+§5.1; the decision came from the owner, not from this document.** Each entry lists
+alternatives, trade-offs, the author's recommendation, and the cost of postponing.
+**Recommendations are not approvals.**
 
-### 5.1 Event coalescing policy *(carried open from architecture §6.6)*
+### 5.1 Event coalescing policy *(E0-1 — **decided: explicit owner approval recorded 2026-12-28**; carried open from architecture §6.6)*
 
 - **Alternatives:** (A) persist every event, no coalescing; (B) coalesce `JobProgress`
   only (latest-wins per job, sequence still allocated per emitted event); (C) coalesce
@@ -1782,8 +1816,8 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   decision to emit (gapless allocation — the worker simply emits less often); clients can detect
   skipped updates only via counters, not sequences. **C:** smallest table; cost:
   "skipped" is invisible and sequence semantics get subtle.
-- **Recommendation (refined in Revisions 8–9; still OPEN — a refined recommendation, not
-  an approval):** **B** — producer-side coalescing of `JobProgress` only, while keeping
+- **Recommendation (refined in Revisions 8–9; approved by the explicit owner decision
+  recorded at the end of this section, 2026-12-28):** **B** — producer-side coalescing of `JobProgress` only, while keeping
   every *emitted* event durable and gap-sequenced. Preserves all §6.5 invariants. The
   policy, stated precisely for an explicit owner decision:
 
@@ -2003,17 +2037,63 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
       means one extra indexed read per progress report attempt, whose cost profile is
       the reasoned estimate above (no benchmark; possible future index dependency if
       the catalog grows).
-  - **Remaining owner choices for E0-1** (all still open): (1) whether the proposed
-    maximum rate (1 emitted `JobProgress` per job per second) is accepted; (2) whether
-    the rate guarantee must hold **across worker restarts/recovery/retries** — i.e.
-    process-local throttle (weak, violations at attempt boundaries) vs the lock-scoped
-    durable check (strong, strict per-job bound, no schema change, subject to the
-    Revision 9 query/timestamp audit above); (3) whether the documented counter
-    staleness behavior — no strict maximum duration, three distinct causes, resolving
-    at the terminal transaction — is acceptable.
-- **Postponement cost:** schema is unaffected either way; but worker reporting code and
-  retention sizing cannot be finalized, so this should be decided **before** P4e worker
-  implementation starts.
+  - **E0-1 owner decision — APPROVED (explicit owner decision, 2026-12-28).** All three
+    previously open E0-1 choices were resolved by **explicit owner approval of the exact
+    recommendation above**, obtained directly from the repository owner before this
+    record was written; no approval was inferred from this document, from the Revision
+    8–11 records, or from any prior recommendation. Recorded decisions:
+
+    1. **Coalescing policy — Policy B, approved.** Producer-side suppression of
+       `JobProgress` **only**, at a **maximum of one emitted `JobProgress` event per job
+       per second**. Only `JobProgress` is initially coalescible; suppressed reports are
+       **not persisted as events**; every **emitted** event remains durable and is never
+       overwritten or deleted as a coalescing mechanism; sequences are allocated **only
+       for emitted events** (§2.11 — allocation stays gapless and monotonic); all other
+       catalogued lifecycle, recovery, cancellation, and terminal events (`JobSubmitted`,
+       `JobStarted`, `JobAttemptFailed`, `JobRecovered`, `JobCancelRequested`,
+       `JobSucceeded`, `JobFailed`, `JobCancelled`) remain durable and are **never**
+       coalesced; **future event types require explicit classification** before they
+       could ever be coalescible. This bounds the progress-event **emission rate** — it
+       does **not** impose a fixed total event-table size: a long-running job can still
+       accumulate progress events over time (retention remains the open §5.2 decision).
+    2. **Rate enforcement — strong lock-scoped durable check, approved.** The job-row
+       lock is acquired **before** checking the job's last emitted `JobProgress`; the
+       rate predicate is evaluated with `clock_timestamp()` **after** acquiring the lock,
+       and `created_at` is written with `clock_timestamp()` (Revision 9 contract).
+       Fencing (§2.8.3), sequence allocation (§2.11), and heartbeat guarantees (heartbeat
+       UPDATE runs even under suppression) are preserved. Client clocks and
+       process-local throttles are **not** enforcement authority.
+    3. **Counter staleness — documented behavior accepted.** No strict maximum staleness
+       duration is promised; the three distinct causes (rate-limit suppression, reporting
+       cadence, idleness) remain distinguished (§2.10); the durable run row remains
+       authoritative for the latest committed counters; the worker-driven fenced
+       terminal transaction commits the final cumulative counters **atomically** with the
+       terminal state and terminal event (request-handler cancel path writes no counters;
+       last committed counters stand); there is **no mandatory final `JobProgress`
+       flush**.
+
+    **Scope of this approval:** the E0-1 design only. It is **not** implementation
+    authorization; it authorizes no task (E1–E7), no migration or its execution, no
+    schema/index change, no ADR-006 action, and no P4f work. **E0 remains incomplete**
+    until the other seven decisions (§5.2 retention, §5.3 payload cap, §5.4 retry
+    policy, §5.6 cancellation race incl. repeated-request semantics, §5.7 idempotency
+    scope, §5.12 outbox disposition, §5.13 gate strictness/deploy strategy) are each
+    decided.
+
+    **Performance qualifications preserved (Revision 11 unchanged):** strong-enforcement
+    **correctness is independent of query performance** — the lock-scoped check, the
+    server-side `clock_timestamp()` contract, and the ≥1s separation hold regardless of
+    scan length; the existing `UNIQUE (job_id, sequence)` index scan cost is **not
+    benchmarked** (reasoned estimate only); repeated-cancellation emission semantics
+    remain unresolved by the still-open §5.6 (E0-5) decision; the per-job configured
+    `max_attempts` budget has **no approved global upper bound** (§5.4 open); and **no
+    future index is selected** — either candidate shape remains a separately reviewed
+    schema-design dependency requiring ADR-006 re-listing (§4.8(4)) with real-data
+    evidence.
+- **Postponement cost:** *(superseded — E0-1 was decided by explicit owner approval on
+  2026-12-28; see the decision record above. Historical text:)* schema is unaffected
+  either way; but worker reporting code and retention sizing cannot be finalized, so this
+  should be decided **before** P4e worker implementation starts.
 
 ### 5.2 Event retention and pruning
 
@@ -2409,7 +2489,7 @@ is authorized by this document.**
 
 | ID | Task | Depends on | Schema approval? | Acceptance criteria (measurable) |
 | --- | --- | --- | --- | --- |
-| E0 | Owner decisions on §5 items needed before code: coalescing (§5.1), retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12), gate strictness/deploy strategy (§5.13). **Excluded by the §5.5 disposition policy (Revision 4):** lease tunables are validated implementation defaults, not an E0 owner decision — the owner may override the defaults during §7 review, which does not gate E0 | — | No | Each listed item has a recorded owner decision; no recommendation is treated as approved by silence; §5.5 defaults are present as validated settings keys with boot-time relation checks (§5.5) |
+| E0 | Owner decisions on §5 items needed before code: coalescing (§5.1) — **decided: explicit owner approval recorded 2026-12-28 (§5.1 decision record)**, retention (§5.2), payload cap (§5.3), retry policy (§5.4), cancel-race rule (§5.6), idempotency scope (§5.7), outbox disposition (§5.12), gate strictness/deploy strategy (§5.13). **Excluded by the §5.5 disposition policy (Revision 4):** lease tunables are validated implementation defaults, not an E0 owner decision — the owner may override the defaults during §7 review, which does not gate E0 | — | No | Each listed item has a recorded owner decision; no recommendation is treated as approved by silence; §5.5 defaults are present as validated settings keys with boot-time relation checks (§5.5) |
 | E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`; retention policy and any required pruning-index shape per §5.2, Revision 5; §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
 | E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3 and obeys the §2.3 contract rules (closed catalog, additive payloads, required/optional split, 4 KB cap); new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
 | E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE; all lease-validity predicates use `clock_timestamp()` (§2.7) | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs **and expired leases with the sweeper disabled (§4.7.6)**, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
@@ -2474,7 +2554,7 @@ its execution.**
       subsequent operation is admitted on an expired lease; and reclaim cleanup deletes
       late-committed chunk rows, preserving the PostgreSQL ownership invariant without a
       design change.
-- [ ] Decide the §5 open items needed before implementation: **§5.1 coalescing, §5.2
+- [ ] Decide the §5 open items needed before implementation: **§5.1 coalescing — decided: explicit owner approval recorded 2026-12-28 (§5.1 decision record); the remaining items below are still open — §5.2
       retention, §5.3 payload cap, §5.4 retry policy, §5.6
       cancellation race, §5.7 idempotency scope, §5.10 REST route naming (gates E6's wire
       contract, Revision 4), §5.12 outbox disposition, §5.13 gate
@@ -2996,6 +3076,56 @@ Verified against `main` @ `2454d62` at authoring time:
   written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
   MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6
   deletion rule untouched).
+
+**Revision 12 verification (2026-12-28, baseline `910369e`):**
+
+- **Approval basis.** The repository owner **explicitly approved** the exact §5.1
+  recommendation — obtained directly from the owner before any edit was written. No
+  approval was inferred from this document, from the Revision 8–11 records, or from any
+  prior recommendation.
+- Git state re-verified before editing: `HEAD == origin/main == 910369e`
+  (`docs: qualify P4e E0-1 conditional scan bound (Revision 11, still open)`), clean
+  working tree including untracked files; `git fetch` confirmed the remote had not
+  advanced.
+- **E0-1 decision recorded (§5.1 decision record).** The three previously open E0-1
+  choices are recorded as approved: (1) **Policy B** — producer-side suppression of
+  `JobProgress` only, maximum one emitted `JobProgress` per job per second; suppressed
+  reports not persisted; emitted events durable and never overwritten/deleted; sequences
+  allocated only for emitted events; all other catalogued events never coalesced; future
+  types require explicit classification. (2) **Strong lock-scoped durable enforcement** —
+  job-row lock acquired before the rate check; rate predicate evaluated and `created_at`
+  written with `clock_timestamp()` after lock acquisition; fencing (§2.8.3), sequence
+  allocation (§2.11), and heartbeat guarantees preserved; no client clocks or
+  process-local throttles as enforcement authority. (3) **Documented counter-staleness
+  accepted** — no strict maximum staleness duration; rate-suppression / reporting-cadence /
+  idleness remain distinct causes; run row authoritative; worker-driven fenced terminal
+  transaction commits final cumulative counters atomically with terminal state and terminal
+  event; no mandatory final `JobProgress` flush.
+- **Status lines updated consistently.** Header Revision 12 note; §5.1 title and
+  recommendation label; §5 intro exception; §2.3 `JobProgress` catalog row; §2.10
+  counter-commit wording; §2.14 Progress transaction row; §4.1 `created_at` Revision 9
+  contract note; §5.1 postponement-cost bullet (marked superseded); §6.1 E0 row; §7
+  decide-list item (checkbox intentionally left unchecked — the other seven E0 decisions
+  are still open).
+- **Performance qualifications preserved (Revision 11 unchanged).** Strong-enforcement
+  correctness is independent of query performance; the existing `UNIQUE (job_id,
+  sequence)` scan cost is not benchmarked; Policy B bounds the progress-event emission
+  **rate**, not the total event-table size (retention remains the open §5.2 decision);
+  E0-5 repeated-cancellation semantics (§5.6) and the §5.4 per-job attempt budget remain
+  undecided; no future index is selected — any candidate shape remains a separately
+  reviewed schema-design dependency requiring ADR-006 re-listing (§4.8(4)).
+- **Historical records preserved verbatim.** Header Revision 8–11 notes and §8 Revision
+  8–11 verification entries are unchanged; their "E0-1 remains OPEN / nothing is approved"
+  statements were accurate at those revision dates. §9 findings are unchanged.
+- **No authorization added.** This is a design decision only: no task (E1–E7), no
+  implementation authorization, no migration written or executed, no schema/index change,
+  no ADR-006 action, no P4f work. **E0 remains incomplete** until the other seven E0
+  decisions (§5.2, §5.3, §5.4, §5.6, §5.7, §5.12, §5.13) are each decided. PD-6, PD-25,
+  PD-26…PD-29, MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing
+  §7.6 deletion rule are untouched.
+- Revision 12 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.**
 
 ---
 
