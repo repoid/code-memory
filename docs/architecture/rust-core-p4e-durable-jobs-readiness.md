@@ -184,6 +184,42 @@ clean working tree, `HEAD == origin/main`. No Rust source, Python source, migrat
 schema, infra, or owner-decision status changed; no recommendation became approved; E0
 is not complete and E1/E3/E4/P4f are not authorized. The audit is recorded in §8
 (Revision 9 verification entry).
+**Revision 10:** 2026-12-28 — documentation-only final correction to the **E0-1 strong
+rate-enforcement performance analysis**, resolving an inconsistency left by Revision 9:
+its "small constant" scan-cost estimate for the lock-scoped rate-check query rested on
+two assumptions the current design does not establish. **E0-1 remains OPEN; nothing is
+approved.** Corrections: (1) **repeated cancellation requests are not bounded by the
+documented contract** — §2.9/§2.14/§2.3 specify only the single cancel request, and
+whether repeated requests while `cancel_requested` is already true emit another
+`JobCancelRequested`, return an idempotent no-event response, or are rejected is
+**unspecified** and must not be assumed idempotent; resolving it belongs to the still
+open §5.6 cancellation-race E0 decision (E0-5 in the E0 assessment numbering), and it
+directly bounds (or fails to bound) the rate-check query's scan length (§2.9, §2.3,
+§2.14, §5.1, §5.6); (2) the attempt bound is restated precisely — `max_attempts` is a
+**finite per-job configured limit** with a **recommended default of 3** and a possible
+**per-job override**, with **no approved global upper bound** and the retry policy open
+in §5.4, so the worst-case scan length scales with the job's configured attempt budget
+rather than with the default (§5.1); (3) the index analysis is reassessed — the existing
+`UNIQUE (job_id, sequence)` index serves the job lookup and descending-sequence
+traversal but `event_type` requires a heap-fetch filter, and two future candidate shapes
+(a partial `(job_id, sequence DESC) WHERE event_type = 'JobProgress'` index and a
+composite `(job_id, event_type, sequence)` index) are conceptually compared **without
+measured performance and without adoption**; any future index remains a separately
+reviewed schema-design dependency under ADR-006 (§4.8(4) re-listing) (§5.1). The scan-cost
+estimate now explicitly depends on three open items: E0-5 cancellation-event
+idempotency/duplication semantics; the §5.4 retry-limit and per-job override policy; and
+any future schema/index decision. The strong correctness guarantee is **not weakened**:
+job-row lock before the rate check, server-side `clock_timestamp()` for comparison and
+insertion, the ≤1 emitted `JobProgress` per job per second bound, no client-clock or
+process-local authority, fencing and sequence allocation, heartbeat updates under
+suppression, durability of emitted events, and the Revision 9 terminal-counter
+semantics all stand. The three E0-1 owner choices are unchanged. Baseline re-verified at
+revision time: git `main` @ `c4ace8f`
+(`docs: audit P4e E0-1 rate enforcement and terminal counters (Revision 9, still open)`),
+clean working tree, `HEAD == origin/main`. No Rust source, Python source, migration,
+schema, infra, or owner-decision status changed; no recommendation became approved; E0
+is not complete and E1/E3/E4/P4f are not authorized. The correction is recorded in §8
+(Revision 10 verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -415,7 +451,7 @@ declared or trivially additive at implementation time.
 | `JobRecovered` | durable | An expired lease was reclaimed by recovery |
 | `JobSucceeded` | durable (terminal) | Terminal success committed |
 | `JobFailed` | durable (terminal) | Terminal failure committed |
-| `JobCancelRequested` | durable | Cancellation requested while active |
+| `JobCancelRequested` | durable | Cancellation requested while active. Emission semantics for **repeated** cancel requests (flag already true) are **not specified** — open §5.6 cancellation-race E0 decision (E0-5 in the E0 assessment numbering); this affects the §5.1 rate-check scan-cost estimate (§2.9) |
 | `JobCancelled` | durable (terminal) | Terminal cancellation committed |
 
 Terminal events (`JobSucceeded`, `JobFailed`, `JobCancelled`) are **always durable and
@@ -941,6 +977,19 @@ likewise re-checks `cancel_requested` first inside the completing transaction, s
 one terminal outcome is committed per attempt (database-enforced by the conditional
 UPDATE).
 
+**Repeated cancel requests (unspecified — audit recorded in Revision 10).** The
+description above does not define what a cancel request does when `cancel_requested` is
+**already true**: whether a repeated request emits another `JobCancelRequested` event,
+returns an idempotent response without another event, or is rejected is not specified
+anywhere in this document — the §2.3 catalog row, the §2.14 "Cancel request" row, and
+§5.6 all describe the single-request case only, and idempotency **must not be assumed**
+without evidence. Resolving it is part of the still-open §5.6 cancellation-race E0
+decision (E0-5 in the E0 assessment numbering), and it directly affects the §5.1
+rate-check query's scan-cost estimate: only a documented false→true emission rule would
+bound `JobCancelRequested` to at most one event per job; if repeated accepted requests
+each emit an event, their number between emitted `JobProgress` events is not bounded by
+the current catalog. No repeated-request behavior is decided here (§5.1, §5.6).
+
 **Cancellation fencing boundaries (clarified in Revision 3).** Two paths can commit the
 terminal `cancelled` state, and their fencing differs deliberately:
 
@@ -1067,7 +1116,7 @@ committed state cannot lose its events.
 | Retry re-queue | UPDATE (`running → pending`) + `JobAttemptFailed` event |
 | Recovery | UPDATE (`running → pending`/`failed`) + `JobRecovered` event |
 | Terminal | Conditional UPDATE (fenced; the worker-driven path also commits the final cumulative counters in the same fenced UPDATE — §5.1) + `JobSucceeded`/`JobFailed`/`JobCancelled` (request-handler cancel: no counter update) |
-| Cancel request | UPDATE `cancel_requested` + `JobCancelRequested` event |
+| Cancel request | UPDATE `cancel_requested` + `JobCancelRequested` event. Repeated-request emission semantics (flag already true) are **unspecified** — open §5.6 (E0-5); see §2.9 |
 
 **Per-transaction consistency analysis (Revision 2, review F).** Isolation level:
 PostgreSQL default **READ COMMITTED** is sufficient — every state mutation is a
@@ -1805,25 +1854,68 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
       cannot both pass within the window. Fencing is unaffected: a stale worker's
       fenced write fails regardless (§2.8.3).
 
-    - **Index suitability (audited in Revision 9).** The only index over `job_events`
-      in the proposed §4.1 schema is `UNIQUE (job_id, sequence)`. It serves the query's
+    - **Index suitability and scan-cost dependencies (audited in Revision 9;
+      dependencies qualified in Revision 10).** The only index over `job_events` in
+      the proposed §4.1 schema is `UNIQUE (job_id, sequence)`. It serves the query's
       `job_id` equality and `ORDER BY sequence DESC LIMIT 1` as a backward index scan
       with **no sort**, but `event_type` is **not** in the index: every candidate row
       needs a heap fetch to evaluate the filter. The query is therefore **not**
       unconditionally cheap — its cost is linear in the number of event rows between
       the job's latest sequence and its most recent `JobProgress`, and Revision 8's
-      "bounded" claim is corrected to a reasoned estimate, not a measured fact. Under
-      the current catalog that span consists of the lifecycle events emitted since the
-      last progress emission — `JobStarted` per claim, `JobAttemptFailed` **or**
-      `JobRecovered` per re-queue (§2.8.3 mutual exclusivity), at most one
-      `JobCancelRequested`, and the terminal event once — a small constant per attempt,
-      with the number of attempts bounded by `max_attempts` (default 3); suppressed
-      progress reports are not inserted at all, so quiet periods add no rows. This is
-      **reasoning, not a benchmark**: no performance measurement exists, and none is
-      claimed. If a future catalog adds high-frequency non-progress event types, an
-      auxiliary index (e.g. `(job_id, event_type, sequence)`) may become necessary for
-      predictable performance — that is a **schema-design dependency requiring separate
-      review and authorization** (recorded here; §4.8-style), and **no index or
+      "bounded" claim is corrected to a reasoned estimate, not a measured fact.
+      **Revision 10 qualification:** Revision 9's estimate of that span as "a small
+      constant" rests on two assumptions the current design does **not** establish,
+      and neither may be resolved here without an owner decision:
+
+      1. **Repeated cancellation requests are not bounded by the documented contract
+         (§2.9, §5.6 — E0-5 open).** Revision 9 counted "at most one
+         `JobCancelRequested`" per span. The documented contract specifies only the
+         single cancel request: whether repeated requests while `cancel_requested` is
+         already true emit another event, return an idempotent no-event response, or
+         are rejected is **unspecified**, and idempotency must not be assumed. If
+         E0-5 establishes that only the false→true transition emits
+         `JobCancelRequested`, at most one such event exists per job and the span's
+         cancellation contribution is bounded; if repeated accepted requests each emit
+         an event, their number between emitted `JobProgress` events is **not bounded
+         by the current catalog** and the scan-cost estimate loses that term.
+      2. **The attempt bound is per-job configured, not globally fixed (§5.4 open).**
+         Revision 9 wrote "bounded by `max_attempts` (default 3)". Precisely:
+         `max_attempts` is a **finite per-job configured limit** with a **recommended
+         default of 3** and an explicitly possible **per-job override** (§4.1); there
+         is **no approved global upper bound**, and the retry classification,
+         constants, and override policy remain the open §5.4 decision. A job
+         configured with a larger `max_attempts` emits proportionally more lifecycle
+         events (`JobStarted` per claim, `JobAttemptFailed` **or** `JobRecovered` per
+         re-queue, §2.8.3 mutual exclusivity), so the worst-case scan length scales
+         with the job's configured attempt budget, not with the recommended default.
+
+      What remains firm under both open items: suppressed progress reports are not
+      inserted at all, so quiet periods add no rows; terminal events are emitted once;
+      and the whole span is finite for any finite configured `max_attempts`. This is
+      still **reasoning, not a benchmark**: no performance measurement exists, and none
+      is claimed. The rate-check performance estimate therefore explicitly depends on
+      three open items: (1) the §5.6 (E0-5) cancellation-event
+      idempotency/duplication semantics; (2) the §5.4 retry-limit and per-job override
+      policy; (3) any future schema/index decision below.
+
+    - **Possible future indexes (conceptual comparison only — no measured performance,
+      no adoption, no migration).** Given the existing unique index's limitations
+      (job lookup and descending-sequence traversal served; `event_type` filtered via
+      heap fetch), two candidate shapes are evaluated for this query:
+      - **Partial index `(job_id, sequence DESC) WHERE event_type = 'JobProgress'`.**
+        Conceptually the closest fit for *this exact query*: the index contains only
+        `JobProgress` rows in scan order, so the `LIMIT 1` lookup touches only matching
+        rows and applies no per-row filter. Conceptual costs: an additional index over
+        the hot insert path, and a size proportional to emitted progress events. Its
+        limitation is that it serves this query shape only — other `event_type`-scoped
+        access patterns still need their own treatment.
+      - **Composite index `(job_id, event_type, sequence)`.** The more general option:
+        serves this query and any future `event_type`-scoped access pattern (relevant
+        if the catalog grows high-frequency non-progress types), at the cost of a
+        larger general-purpose index over all event rows.
+      Neither shape is chosen or authorized here. If either becomes necessary, it is a
+      **schema-design dependency requiring separate review and the applicable ADR-006
+      authorization (§4.8(4) re-listing)** — recorded, not adopted, and **no index or
       migration is added by this document**. Retention pruning (§5.2) cannot disturb
       the query: pruning deletes events only for **terminal** runs, while the rate
       check matters only for **active** jobs, so the rows it scans are never pruned
@@ -2163,6 +2255,14 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   concurrent success) vs first-writer-wins with explicit conflict error.
 - **Recommendation:** **terminal-wins with idempotent no-op cancel** on terminal rows;
   worker re-checks `cancel_requested` inside the completing transaction.
+- **Repeated-request semantics belong to this open decision (recorded in Revision 10).**
+  §2.9 does not specify what a cancel request does when `cancel_requested` is already
+  true — another `JobCancelRequested` event, an idempotent no-event response, or a
+  rejection. This is part of the open decision above, is not decided here, and it also
+  settles a dependency of the §5.1 rate-check query's scan-cost estimate: only an
+  explicit false→true emission rule bounds the number of `JobCancelRequested` events
+  per job; if repeated accepted requests each emit an event, that count is unbounded
+  by the current catalog between emitted `JobProgress` events.
 - **Postponement cost:** moderate — the conditional-UPDATE fencing in §2.8/§2.9 is the
   enforcement point; retrofitting race semantics later means touching every terminal
   path. Decide before worker implementation.
@@ -2653,7 +2753,12 @@ Verified against `main` @ `2454d62` at authoring time:
   types is recorded as a schema-design dependency requiring separate review and
   authorization; **no index or migration is added by this document**. Retention pruning
   (§5.2) cannot interfere: it deletes events only for terminal runs, while the check
-  matters only for active jobs.
+  matters only for active jobs. **[Superseded in part in Revision 10 — the "at most one
+  `JobCancelRequested`" count and the `max_attempts` (default 3) bound in this bullet
+  assume unspecified behavior: repeated cancel-request emission semantics (§5.6/E0-5)
+  and the per-job override retry policy (§5.4) remain open, so the span is not proven
+  to be a small constant. See §5.1 (Revision 10 qualification) and the Revision 10
+  verification entry.]**
 - **Timestamp semantics corrected (§5.1, §4.1, §2.10).** `now()`/`transaction_timestamp()`
   is frozen at BEGIN; a progress transaction that waits on the job-row lock would carry
   a stale timestamp, and a concrete interleaving was constructed showing two emitted
@@ -2710,6 +2815,87 @@ Verified against `main` @ `2454d62` at authoring time:
   is not complete; E1/E3/E4/P4f are not authorized; no implementation, migration, or
   schema authorization was performed.
 - Revision 9 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
+  MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6
+  deletion rule untouched).
+
+**Revision 10 verification (2026-12-28, baseline `c4ace8f`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == c4ace8f`
+  (`docs: audit P4e E0-1 rate enforcement and terminal counters (Revision 9, still open)`), clean
+  working tree; `git fetch` confirmed the remote had not advanced.
+- **Repeated-cancellation-request audit (§2.9, §2.14, §2.3, §5.6).** Verified that the
+  documented contract specifies only the single cancel request: §2.9's table and race
+  description, the §2.14 "Cancel request" row, and the §2.3 `JobCancelRequested` catalog
+  row all describe one request setting `cancel_requested = true` and emitting one event,
+  and none specifies what happens when the flag is already true (another event, an
+  idempotent no-event response, or a rejection). Revision 9's "at most one
+  `JobCancelRequested`" per rate-check span is therefore unsupported, and idempotency is
+  **not** assumed. The dependency is documented explicitly in §2.9, §2.3, §2.14, §5.6,
+  and §5.1: if E0-5 (§5.6) establishes that only the false→true transition emits
+  `JobCancelRequested`, the span's cancellation contribution is bounded to one event per
+  job; if repeated accepted requests each emit an event, their number between emitted
+  `JobProgress` events is not bounded by the current catalog. **No repeated-request
+  behavior was decided** — resolving it is part of the open §5.6 E0 decision.
+- **Attempt-bound correction (§5.1; cross-checked against §2.8.2, §2.8.7, §4.1, §5.4).**
+  Revision 9's "number of attempts bounded by `max_attempts` (default 3)" conflated the
+  recommended default with a global bound. The corrected language distinguishes: a
+  **finite per-job configured** attempt limit; the **recommended default of 3**; the
+  explicitly possible **per-job override** (§4.1 column); the **absence of an approved
+  global upper bound**; and the resulting effect on the worst-case scan length — it
+  scales with the job's configured attempt budget, not with the default. The §5.4 retry
+  policy (classification, constants, override policy) remains open; no retry decision was
+  made and no new maximum was imposed. §2.8.2/§2.8.7/§4.1/§5.4 were inspected and
+  already state the per-job nature correctly; only §5.1's estimate required correction
+  (plus the Revision 9 §8 annotation).
+- **Index reassessment (§5.1).** The proposed query and the existing
+  `UNIQUE (job_id, sequence)` index are preserved for analysis: the index supports the
+  `job_id` lookup and descending-sequence traversal without a sort; `event_type` is not
+  part of the index, so candidate rows require a heap-fetch filter; scan cost depends on
+  the number of non-`JobProgress` events after the last `JobProgress` event, which is
+  **not proven to be a small constant** until the cancellation-event and retry-limit
+  semantics above are settled. Two future candidate shapes are compared conceptually —
+  a partial `(job_id, sequence DESC) WHERE event_type = 'JobProgress'` index (closest
+  fit for this query; no per-row filter; serves this query shape only; additional index
+  on the hot insert path) and a composite `(job_id, event_type, sequence)` (general;
+  also serves future `event_type`-scoped access; larger over all event rows) — with **no
+  measured performance claimed and no shape adopted**. Any future index remains a
+  separately reviewed schema-design dependency requiring the applicable ADR-006
+  authorization (§4.8(4) re-listing); **no index, migration, or schema change was added.**
+- **Strong correctness guarantee preserved (§5.1).** Nothing in this correction weakens
+  the recommended lock-scoped durable enforcement: the job-row lock is still acquired
+  before the rate check; the comparison and `created_at` insertion still use
+  server-side `clock_timestamp()`; the bound remains a maximum of one emitted
+  `JobProgress` per job per second; there is no client-clock dependency and no
+  process-local authority; fencing (§2.8.3) and sequence allocation (§2.11) are
+  untouched; heartbeats are still updated even when a progress event is suppressed;
+  emitted events remain durable and are never overwritten; and the Revision 9 terminal
+  counter/transaction semantics are unchanged. The rate-check correctness argument was
+  not altered — only its performance cost is now qualified.
+- **Owner-decision boundaries.** The three existing E0-1 owner choices in §5.1 are
+  unchanged (accept the 1/s maximum rate; weak vs strong enforcement; accept the
+  documented staleness behavior). The dependencies affecting the rate-check performance
+  estimate are explicitly identified: (1) E0-5 cancellation-event
+  idempotency/duplication semantics (§5.6); (2) the §5.4 retry-limit and per-job
+  override policy; (3) any future schema/index decision. No schema/index decision was
+  added to the approved architecture.
+- **Cross-document consistency rechecked:** §2.3 (catalog row annotated; contract rules
+  unchanged), §2.8.2/§2.8.7 (attempt contract unchanged — per-job bound already stated
+  correctly), §2.9 (repeated-request gap documented; fencing and terminal-wins
+  unchanged), §2.10, §2.11 (sequence allocation untouched), §2.14 ("Cancel request" row
+  annotated; other rows unchanged), §4.1 (no change — the `max_attempts` row already
+  records the per-job override), §4.8 (unchanged; the future-index dependency references
+  its item 4), §5.1, §5.4 (inspected, no change), §5.6 (repeated-request scope recorded
+  within the open decision), §6.1 (E0/E3/E4 gating unchanged). The architecture document
+  was **read only**; its §6.5 invariants are preserved and its §6.6 questions remain
+  unresolved — not reinterpreted as decisions.
+- **E0-1 remains OPEN.** This correction is a recommendation refinement, not an approval;
+  E0 is not complete; E1/E3/E4/P4f are not authorized; no implementation, migration, or
+  schema authorization was performed; no owner decision (E0-5, §5.4, or any future index)
+  was made.
+- Revision 10 changed **only** this documentation file. **No Rust source, Python source,
   Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
   Compose, or Dashboard artifact was created, modified, or executed.** No migration was
   written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
