@@ -76,6 +76,32 @@ annotated accordingly). Baseline re-verified at revision time: git `main` @ `c9d
 No Rust source, Python source, migration, schema, infra, or owner-decision status changed;
 OD-8, OD-9, PD-6, PD-25, and the incremental-indexing §7.6 deletion rule are unchanged.
 The findings are recorded in §9 (Revision 5 subsection).
+**Revision 6:** 2026-12-28 — documentation-only clarification patch resolving two
+technical findings from the completed read-only E0 assessment, before the owner makes the
+eight E0 decisions. (1) §5.2 pruning eligibility changes from a denylist
+(`event_type NOT IN` terminal classes — which would make newly introduced event types
+prunable by default) to an **explicit prunable allowlist**: unknown and future event
+types are retained by default; `JobProgress` is recommended as the only initially
+prunable type; `JobSubmitted`, `JobStarted`, `JobAttemptFailed`, `JobRecovered`, and
+`JobCancelRequested` (and any future type) require an explicit retention-policy decision
+before becoming prunable; the example SQL now uses `event_type IN ('JobProgress')`
+(§5.2, §2.13, §4.1, §4.6, §4.7 item 4). The 30-day default, terminal-completion
+anchoring, permanent retention of run rows and terminal events, bounded-batch pruning,
+and the no-new-index analysis are preserved. (2) §5.4 gains an **uncertain PostgreSQL
+transaction-outcome protocol**: confirmed rollback, confirmed commit, and unknown
+outcome are distinguished; a connection failure (especially after COMMIT was sent) does
+not prove rollback; unknown-outcome failures must not blind-retry; reconciliation uses
+a fresh connection and durable, operation-specific evidence (all fields already exist in
+§4.1 — no new column or migration); when the outcome is undeterminable the worker yields
+to existing lease recovery instead of inventing a rollback; class `08` remains a
+retryable candidate only under this protocol (§5.4, §2.8.7, §2.16, §4.7 item 9, §6.1 E4).
+No contract, classification list, constant, or decision status changed. Baseline
+re-verified at revision time: git `main` @ `6b8f7c8`
+(`docs: refine P4e owner-decision recommendations`), clean working tree,
+`HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
+owner-decision status changed; OD-8, OD-9, PD-6, PD-25, PD-26…PD-29, MBR-01…MBR-11, and
+the incremental-indexing §7.6 deletion rule are unchanged. The findings are recorded in
+§9 (Revision 6 subsection).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -760,6 +786,10 @@ stale worker act — it can only delay the row's return to `pending`/terminal st
   whitelist: embedding/vector-provider transient unavailability and connection-level
   PostgreSQL failures (SQLSTATE class `08`, `40001`, `40P01`) are retryable candidates;
   invalid input, identity errors, and deterministic constraint/data errors are not.
+  Connection-level class `08` failures are retryable **only under the §5.4
+  uncertain-outcome protocol** (Revision 6): a connection failure after COMMIT was sent
+  does not prove rollback, so re-queue requires fresh-connection reconciliation against
+  durable evidence — never a blind retry.
 - **Backoff via `next_attempt_at`.** A retryable re-queue sets
   `next_attempt_at = now() + backoff(attempt)`, recommended exponential
   `BASE × 2^(attempt-1)` with `BASE = 30s` capped at `CAP = 10m` (**open**, §5.4). The
@@ -913,9 +943,12 @@ rows, keep the latest counters) is **open** (§5.1).
 - **Terminal events: retained (recommended).** The recommended retention policy (§5.2,
   §4.6) keeps each run's terminal event (`JobSucceeded`/`JobFailed`/`JobCancelled`) for at
   least as long as the run row, so the final outcome is always auditable alongside the
-  state. Non-terminal classes (notably `JobProgress`) are pruned under the configured
-  window. Whether terminal events are retained *forever* or under the same window is part
-  of the §5.2 decision; the recommendation is to retain them with the run row.
+  state. Non-terminal classes are pruned **only if explicitly allowlisted** under the
+  §5.2 prunable allowlist (Revision 6; recommended: `JobProgress` only) within the
+  configured window — every other class, including any non-allowlisted non-terminal class
+  and any future type, is retained by default. Whether terminal events are retained
+  *forever* or under the same window is part of the §5.2 decision; the recommendation is
+  to retain them with the run row.
 - **Behavior when all events are pruned.** A replay request with any cursor returns
   `events_retention_truncated` (or an empty result with the truncation flag set), and the
   client resyncs from the run row's current state and counters. No component infers state
@@ -1015,7 +1048,9 @@ absolute wall-clock bound, so a job that reaches it cannot complete within it an
 re-queueing cannot change that — exhaustion commits terminal `failed` regardless of
 attempts remaining, and retry scheduling never extends `deadline_at` (§5.4). Transient
 *per-attempt* timeouts (embedding/Qdrant/PostgreSQL) remain retryable candidates under
-the §5.4 whitelist; the earlier text classifying `deadline_at` expiry as a "retryable
+the §5.4 whitelist; a PostgreSQL connection failure of unknown outcome additionally
+requires the §5.4 uncertain-outcome reconciliation protocol before any re-queue
+(Revision 6). The earlier text classifying `deadline_at` expiry as a "retryable
 timeout when attempts remain" conflated the absolute job deadline with per-attempt
 transient timeouts and is superseded.
 
@@ -1304,7 +1339,7 @@ All DDL is additive. PostgreSQL dialect; UUIDv7 application-generated (ADR-003).
 | `occurred_at` | `timestamptz` NOT NULL | |
 | `payload` | `jsonb` NOT NULL DEFAULT '{}' | Progress/trace data; size-bounded (§5.3) |
 | `traceparent` | `varchar(255)` NULL | |
-| `created_at` | `timestamptz` NOT NULL | Insert time (pruning uses this) |
+| `created_at` | `timestamptz` NOT NULL | Insert time; the §5.2 pruning query is run-driven and carries no `created_at` predicate |
 
 Constraints and indexes:
 
@@ -1465,8 +1500,10 @@ call, would violate both §2.20 and this rule.
   hundreds of KB per run**. Uncoalesced per-file progress would multiply this by the file
   count; that is the main cost driver the coalescing decision controls.
 - `indexing_runs` growth is unchanged by P4e (one row per run, wider columns).
-- **Retention (open, §5.2):** recommended baseline — prune non-terminal event classes for
-  terminal jobs after a configurable window (default 30 days), **always retain the run
+- **Retention (open, §5.2):** recommended baseline — prune **only the explicitly
+  allowlisted event classes** (§5.2, Revision 6; recommended: `JobProgress`) for
+  terminal jobs after a configurable window (default 30 days); unknown and future event
+  types are retained by default. **Always retain the run
   row and its terminal event** (or the run row alone with terminal state; the terminal
   event itself is small and recommended for retention). Pruning is a periodic maintenance
   task, not a trigger; the concrete batched pruning query, its eligibility definition,
@@ -1490,7 +1527,9 @@ call, would violate both §2.20 and this rule.
    sweep → `JobRecovered` → bounded retry → terminal state; assert no duplicate terminal
    events.
 4. Retention tests: insert events beyond a test retention window; assert pruning removes
-   coalescible classes, retains terminal/durable classes, and replay reports truncation.
+   **only allowlisted classes** (§5.2, recommended: `JobProgress`), retains every
+   non-allowlisted class — terminal classes and lifecycle classes alike — and replay
+   reports truncation.
 5. Existing suites must stay green: `rest_contract`, `proto_contract`,
    `transport_conformance` are extended (not weakened) with the new operations.
 6. **Strict-expiry fencing tests (Revision 3):** with the sweeper *disabled*, expire a
@@ -1524,6 +1563,13 @@ call, would violate both §2.20 and this rule.
 8. **Event-contract tests (Revision 3):** a reader skips (never fails on) an unknown
    `event_type` and a higher `schema_version`; ignores an unrecognized optional payload
    field; `(job_id, sequence)` dedup holds across a version-compatible payload change.
+9. **Uncertain-outcome retry test (Revision 6, §5.4):** a harness that fails the
+   connection after COMMIT was sent (or otherwise produces an unknown transaction
+   outcome) must assert the worker performs **no blind retry/re-queue**: reconciliation
+   runs on a fresh connection against durable, operation-specific evidence; the
+   reconciled operation is not repeated non-idempotently and its effects are not
+   duplicated; and when the outcome cannot be determined, the run is safely reclaimed via
+   lease expiry and the sweep (§2.8.6) rather than an assumed rollback.
 
 ### 4.8 Schema changes requiring separate ADR-006 approval (explicit list)
 
@@ -1586,20 +1632,23 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
 - **The actual pruning query (specified in Revision 5; the earlier index recommendation
   is retracted below).** Eligibility under policy B is anchored at the *run's terminal
   completion time*, not at event age: an event row is eligible only when its run is
-  terminal, the retention window has elapsed since that terminal completion, and the
-  event is not a terminal class. The query this policy implies, executed in **bounded
-  batches** (one short transaction per batch, repeated until zero rows, with a pause
-  between batches so a large backlog cannot monopolize the 10-connection pool):
+  terminal, the retention window has elapsed since that terminal completion, **and the
+  event type is explicitly on a prunable allowlist**. The query this policy implies,
+  executed in **bounded batches** (one short transaction per batch, repeated until zero
+  rows, with a pause between batches so a large backlog cannot monopolize the
+  10-connection pool):
 
   ```sql
-  -- one batch; $batch_size keeps each transaction short and bounded
+  -- one batch; $batch_size keeps each transaction short and bounded.
+  -- 'JobProgress' is the proposed prunable allowlist (Revision 6); types are added
+  -- only through an explicit retention-policy decision, never by default.
   WITH batch AS (
     SELECT e.id
       FROM indexing_runs r
       JOIN job_events e ON e.job_id = r.id
      WHERE r.status IN ('succeeded', 'failed', 'cancelled')
        AND COALESCE(r.finished_at, r.updated_at) <= now() - $retention
-       AND e.event_type NOT IN ('JobSucceeded', 'JobFailed', 'JobCancelled')
+       AND e.event_type IN ('JobProgress')
      LIMIT $batch_size
   )
   DELETE FROM job_events e USING batch b WHERE e.id = b.id;
@@ -1607,8 +1656,29 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
 
   This identifies terminal jobs via `r.status`, measures the retention window from the
   terminal completion timestamp (`finished_at`, falling back to `updated_at` for rows
-  where it was never set), and selects exactly the non-terminal event classes of those
-  jobs. Terminal events and the run rows themselves are never touched.
+  where it was never set), and selects only the explicitly-allowlisted event classes of
+  those jobs. Terminal events, the run rows themselves, and every event type **not** on
+  the allowlist are never touched.
+- **Fail-safe allowlist semantics (Revision 6 refinement; still a *recommendation
+  requiring owner approval* — not approved).** The Revision 5 query used a denylist
+  (`event_type NOT IN ('JobSucceeded', 'JobFailed', 'JobCancelled')`), which makes every
+  newly introduced or unknown event type eligible for deletion **by default** — a
+  fail-unsafe default for a catalog whose types are extended additively (§2.3). The
+  allowlist inverts that: **unknown and newly introduced event types are retained by
+  default**, and an event is pruned only if its type appears on the allowlist. Three
+  distinct things must not be conflated:
+  - **The proposed retention policy** — policy B with the allowlist predicate above —
+    remains an **open recommendation** under the §5.2 E0 decision. Nothing in this
+    refinement is approved.
+  - **Explicitly prunable event types (recommended):** `JobProgress` only. It is the
+    high-frequency, coalescible progress feed (§2.10, §5.1); losing it after terminal
+    completion affects neither the run's authoritative state (§2.13) nor audit of the
+    outcome.
+  - **Event types whose pruning eligibility still requires an explicit retention-policy
+    decision:** `JobSubmitted`, `JobStarted`, `JobAttemptFailed`, `JobRecovered`,
+    `JobCancelRequested`, and every future catalog type. These must never silently
+    become prunable — adding any of them to the prunable set is part of the §5.2 owner
+    decision, not an implementation detail.
 - **Index evaluation for that query (no benchmark exists; no optimality is claimed).**
   The query is **run-driven**: the filtering predicates are on `indexing_runs`
   (terminal status + old terminal completion), and the join into `job_events` is on
@@ -1685,7 +1755,7 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   | --- | --- | --- |
   | Embedding-service transient failure | provider unavailable, request timeout, transient server error (5xx) | provider error class |
   | Qdrant transient failure | store unavailable, timeout, transient server error (5xx) | client error class |
-  | Transient PostgreSQL connection failure | pool-acquire timeout, connection reset/closed | SQLSTATE class `08` and driver connection errors |
+  | Transient PostgreSQL connection failure | pool-acquire timeout, connection reset/closed — retryable **only under the uncertain-outcome protocol below** | SQLSTATE class `08` and driver connection errors |
   | PostgreSQL serialization failure | concurrent-update conflict | SQLSTATE `40001` |
   | PostgreSQL deadlock | deadlock detected | SQLSTATE `40P01` |
   | Other explicitly identified transient infrastructure failures | must be individually enumerated at implementation; never inferred | explicit list only |
@@ -1701,6 +1771,60 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
   | Authorization or permission failures | denied operation |
   | Cancellation | job cancellation is a terminal outcome (§2.9), not a retryable failure |
   | Deadline exhaustion | `deadline_at` is absolute — see the §2.16 correction and the deadline clarification below |
+
+- **Uncertain PostgreSQL transaction outcomes (clarified in Revision 6; an implementation
+  requirement attached to the §5.4 recommendation, not a new decision).** A database
+  transaction that ends in a connection failure has three distinct possible outcomes, and
+  the design must distinguish them: **confirmed rollback** (the server rejected or
+  aborted the transaction and the driver observed it — e.g. an error response received
+  before COMMIT was sent, or `40001`/`40P01`, where PostgreSQL rolls the transaction back
+  server-side and the connection stays usable); **confirmed commit** (the server
+  acknowledged COMMIT); and **unknown outcome** (the connection failed while the
+  transaction was in flight or after COMMIT was sent, with no acknowledgment received).
+  A connection failure — especially after COMMIT has been sent — **does not prove the
+  transaction rolled back**; it may have committed. Requirements:
+
+  1. A connection-level failure with an **unknown outcome must not trigger an
+     unconditional blind retry** or blind re-queue that assumes the failed operation left
+     no durable trace.
+  2. Reconciliation must use a **fresh database connection** — the failed connection
+     carries no trustworthy view of what committed.
+  3. Reconciliation must inspect **durable, operation-specific evidence** for the run
+     being reconciled: the run row (`status`, `attempt`, `lease_epoch`, `worker_id`,
+     `last_sequence`), the event rows allocated under `UNIQUE (job_id, sequence)`, and
+     the durable effects specific to the operation being reconciled (e.g. committed
+     `code_chunks` rows for a chunk-persist transaction; a committed terminal transition
+     for a terminal write).
+  4. **No single field is a universal outcome oracle.** Checking `status` or
+     `last_sequence` alone does not always prove the outcome of every operation — the
+     evidence that decides an outcome is operation-specific, and the reconciliation
+     logic must be written per operation rather than generalized to one status check.
+  5. Reconciliation must **reuse the existing guarantees** wherever applicable:
+     conditional transition UPDATEs (§2.7), the `UNIQUE (job_id, sequence)` constraint,
+     lease fencing (§2.8.3, §2.8.5), the fenced chunk-write transaction (§2.20), and
+     idempotent submit (§2.6). These already make some operations safely replayable and
+     make their effects attributable; reconciliation must not duplicate or bypass them.
+  6. If the outcome **cannot be conclusively determined** from durable evidence, the
+     implementation must not invent a successful rollback and must not repeat a
+     non-idempotent operation blindly. The safe default is to **yield to existing lease
+     recovery**: the worker stops writing (its next fenced write fails anyway, §2.8.3
+     case 7 — a stale worker is silent), and the periodic/startup sweep (§2.8.6)
+     reclaims the run via lease expiry like any crashed attempt. Any operation whose
+     effects cannot be attributed to a lease generation requires an explicit
+     reconciliation mechanism instead, documented at implementation time.
+  7. SQLSTATE class `08` remains a retryable candidate **only when this
+     uncertain-outcome protocol is respected**; a bare "retry on any `08`" reading is
+     rejected. The rest of the classification above is unchanged: `40001` and `40P01`
+     remain retryable candidates; deterministic constraint/data errors remain
+     non-retryable; unknown errors fail closed; cancellation and deadline exhaustion
+     remain terminal; attempts increment only at claim (§2.8.2); backoff uses
+     `next_attempt_at`; the absolute deadline is never extended.
+  8. **No new schema is introduced by this clarification.** Every evidence field named
+     in item 3 already exists in §4.1 / `0001_baseline` (`status`, `attempt`,
+     `lease_epoch`, `worker_id`, `last_sequence`, `job_events`, `code_chunks`). If a
+     future operation's evidence would require additional schema or a materially
+     different protocol, that operation must document the gap and stop rather than
+     invent an implementation or add a column solely for this clarification.
 
 - **Backoff formula and attempt-number convention (stated precisely).** After the claim
   that just failed, the re-queue sets `next_attempt_at = now() + min(BASE ×
@@ -1883,7 +2007,7 @@ is authorized by this document.**
 | E1 | Migration `0002_durable_job_events` (§4.1) + schema-gate pin updates in Rust and Python (§4.5) | E0 (final column list incl. `next_attempt_at`; retention policy and any required pruning-index shape per §5.2, Revision 5; §5.13 deploy strategy), **separate ADR-006 authorization** | **Yes — items §4.8(1)–(3)** | Migration applies cleanly on a `0001_baseline` database; downgrade documented; **old binaries fail closed against the new schema as expected (§4.5) — the deploy follows the maintenance-window sequence in §4.4**; gate tests pass both directions (§4.7.2) |
 | E2 | Application event definitions (`application/events.rs`), commands/queries/results for job operations, new stable error codes + gRPC projections | E0 | No | Event envelope serializes without transport deps; catalog matches §2.3 and obeys the §2.3 contract rules (closed catalog, additive payloads, required/optional split, 4 KB cap); new codes appear in `application/errors.rs` and both projection tables; `proto_contract`/`rest_contract` pins updated and passing |
 | E3 | Durable job persistence layer: submit/claim/transition/cancel/recover SQL with fencing; `src/runs.rs` transition table extended (`running → pending`) and job-path transitions converted from read-then-update to conditional UPDATE; all lease-validity predicates use `clock_timestamp()` (§2.7) | E1, E2 | No (consumes E1 schema) | Unit/gated tests: gapless sequence *allocation* under concurrency, fencing rejects stale epochs **and expired leases with the sweeper disabled (§4.7.6)**, `UNIQUE(job_id,sequence)` enforced, idempotent submit replays, claim honors `next_attempt_at` backoff (§4.7.1) |
-| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); chunk writes via the §2.20 fenced `SELECT … FOR UPDATE` transaction (no lease renewal inside; admission-fenced, completion-not-fenced linearization per §2.8.1); reclaim cleanup deletes prior chunk rows + id-resolved Qdrant points (§2.8.7); lease tunables from validated settings defaults (§5.5) | E3, E0(§5.4, §5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); chunk-write vs reclaim concurrency test **and the lease-expiry-between-verification-and-commit test (§4.7 item 7)**; in-flight Qdrant batches bounded by the per-batch semaphore (§2.20); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors) |
+| E4 | Worker runtime: bounded pool, lease/heartbeat, retry with `next_attempt_at` backoff, deadline, startup + periodic recovery sweep; attempt counted only at claim (§2.8.2); chunk writes via the §2.20 fenced `SELECT … FOR UPDATE` transaction (no lease renewal inside; admission-fenced, completion-not-fenced linearization per §2.8.1); reclaim cleanup deletes prior chunk rows + id-resolved Qdrant points (§2.8.7); lease tunables from validated settings defaults (§5.5) | E3, E0(§5.4, §5.6) | No | Crash-injection test: killed worker's job is recovered via lease expiry, retried ≤ max_attempts *claims*, exactly one terminal event and no competing `JobAttemptFailed`/`JobRecovered` for the same attempt (§2.8.3); chunk-write vs reclaim concurrency test **and the lease-expiry-between-verification-and-commit test (§4.7 item 7)**; in-flight Qdrant batches bounded by the per-batch semaphore (§2.20); worker count bounded by config; no unbounded channel (assert via bounded-capacity constructors); uncertain-outcome retry tested per §4.7 item 9 (no blind retry on unknown PostgreSQL transaction outcome; safe lease-recovery fallback, §5.4) |
 | E5 | Async indexing bridge: wire `RepositoryIndexer` into a worker-executed job; synchronous `POST .../index` behavior **unchanged** and routed through the same claim protocol with a synthetic worker id (§2.21) | E4 | No | Existing synchronous integration tests pass unchanged; a sync run is never concurrently claimable by a worker (test); crashed sync request is recovered by the sweep (§2.21); new async path produces the same terminal `IndexRunResult` shape; partial progress visible via run query mid-run |
 | E6 | REST + gRPC job operations (§2.18): submit, get, list, cancel, poll events; OpenAPI + proto updated in the same commit | E3, E5, §5.10 route naming (wire contract, Revision 4) | No | `rest_contract` and `proto_contract` extended and green; `transport_conformance` fixtures cover submit/get/cancel/poll parity across both transports (same stable codes, §7.4 projections) |
 | E7 | Verification and failure testing pass: §4.7 suites, retention tests (if §5.2 decided), full gated run | E1–E6 | No | All ungated tests pass; gated suites pass except the known pre-existing reconcile failure (§1.1); crash/recovery/retention tests demonstrated |
@@ -1921,10 +2045,10 @@ listed separately in §4.8(2); (5) P4f (F1–F3) requires its own authorization 
 acceptance. **Approving the design does not authorize implementation, the migration, or
 its execution.**
 
-- [ ] Review and accept (or request changes to) this readiness document, **Revision 5**
+- [ ] Review and accept (or request changes to) this readiness document, **Revision 6**
       (including the §9 design-review findings and their resolutions — the Revision 2
-      table, the Revision 3 subsection, the Revision 4 subsection, and the Revision 5
-      subsection).
+      table, the Revision 3 subsection, the Revision 4 subsection, the Revision 5
+      subsection, and the Revision 6 subsection).
 - [ ] Confirm the **one state-machine addition** — `running → pending` retry re-queue
       (§2.5) — as an explicit design decision, including its `src/runs.rs` code change and
       the invariant that no schema CHECK change is required.
@@ -2125,15 +2249,53 @@ Verified against `main` @ `2454d62` at authoring time:
   written or run; no re-indexing or operational cleanup was performed; no
   owner-decision status changed; no recommendation was converted to an approval.
 
+**Revision 6 verification (2026-12-28, baseline `6b8f7c8`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == 6b8f7c8`
+  (`docs: refine P4e owner-decision recommendations`), clean working tree, no untracked
+  files; `git fetch` confirmed the remote had not advanced. `6b8f7c8` is
+  documentation-only, so all §1/§8 source facts remain valid at the Revision 6 baseline.
+- §5.2 allowlist refinement checked against the event catalog (§2.3) and the pruning
+  query: the query predicate changed from `event_type NOT IN (terminal classes)` to
+  `event_type IN ('JobProgress')` (the proposed allowlist); eligibility remains anchored
+  at terminal completion (`COALESCE(finished_at, updated_at)`); bounded-batch
+  structure, the 30-day default, retention of run rows + terminal events, and the index
+  analysis (run-driven query; `UNIQUE (job_id, sequence)` suffices; `(job_id,
+  created_at)` remains retracted; no new pruning index required) are unchanged. The
+  §4.1 `created_at` note ("pruning uses this") was corrected — the query carries no
+  `created_at` predicate. §2.13, §4.6, and §4.7 item 4 aligned with allowlist
+  semantics; no `NOT IN` pruning predicate remains anywhere in the document.
+- §5.4 uncertain-outcome protocol checked against the schema: every evidence field
+  named (`status`, `attempt`, `lease_epoch`, `worker_id`, `last_sequence`, `job_events`
+  under `UNIQUE (job_id, sequence)`, `code_chunks` per `run_id`) exists in §4.1 /
+  `0001_baseline`, so no new column, index, or migration is introduced; no
+  operation-specific evidence gap was found in the current design. The classification
+  is unchanged (`40001`/`40P01` retryable; classes `23`/`22`/`42` and all unlisted
+  classes non-retryable; unknown errors fail closed; cancellation and deadline
+  exhaustion terminal; attempt increments only at claim; backoff via `next_attempt_at`;
+  the absolute deadline is never extended). §2.8.7 and §2.16 cross-referenced; §4.7
+  item 9 adds the test; the §6.1 E4 acceptance criteria updated.
+- Cross-section consistency verified: §5.2 ↔ §2.13 ↔ §4.1 ↔ §4.6 ↔ §6.1 (E0/E1/E7) ↔
+  §7 checklist agree on allowlist semantics; §5.4 ↔ §2.8.7 ↔ §2.16 ↔ §4.7 item 9 ↔
+  §6.1 E4 agree that class `08` is retryable only under the uncertain-outcome protocol;
+  the revision history (header, §8, §9) describes both clarifications.
+- Revision 6 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
+  MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the §7.6 deletion rule untouched);
+  no recommendation was converted to an approval; no E-task, migration, infrastructure,
+  or P4f work was performed.
+
 ---
 
-## 9. Design-review findings and resolutions (Revision 2; Revision 3, Revision 4, and Revision 5 subsections below)
+## 9. Design-review findings and resolutions (Revision 2; Revision 3, Revision 4, Revision 5, and Revision 6 subsections below)
 
 This section records the owner-review findings (1–4) and concurrency reviews (A–F) of
 Revision 2 — preserved verbatim below — followed by the Revision 3 findings from the
-review of `79dac48`, the Revision 4 findings from the review of `bd11dac`, and the
-Revision 5 findings from the review of `c9da176`. Nothing
-here changes an owner-decision status; every resolution below is a **Recommendation**
+review of `79dac48`, the Revision 4 findings from the review of `bd11dac`, the
+Revision 5 findings from the review of `c9da176`, and the Revision 6 findings from the
+review of `6b8f7c8`. Nothing here changes an owner-decision status; every resolution below is a **Recommendation**
 pending the §7 checklist (the Revision 3 fencing decisions and the Revision 4
 linearization semantics are listed there as confirmation items, not open alternatives).
 
@@ -2188,6 +2350,14 @@ checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknow
 | R5-4 | §2.16 stated that `deadline_at` expiry is "classified as a retryable timeout when attempts remain", contradicting the absolute-deadline semantics of §4.1 and architecture §8.4 — a job that has reached its absolute deadline cannot complete within it, so re-queueing cannot help. | §2.16 corrected: `deadline_at` exhaustion is **terminal and non-retryable**, committed regardless of attempts remaining; retry scheduling never extends `deadline_at`. The correction is consistent with the §5.4 "deadline is never extended" clarification and with the §5.4 non-retryable candidate list; transient *per-attempt* timeouts remain retryable candidates under the §5.4 whitelist. | None; the correction only removes a contradiction. |
 | R5-5 | The §5.5 startup validation required "the sweeper interval must be at least one heartbeat period" and failed closed on violation, presenting an operational heuristic as a correctness requirement. Under strict expiry + fencing, no correctness property depends on that relation. | §5.5 corrected: the check is **removed as a correctness gate**. With strict lease expiry (§2.8.1), `clock_timestamp()` predicates (§2.7), and the fenced chunk-write transaction (§2.20), a faster sweeper cannot steal a live lease and a slower sweeper cannot corrupt state — it only delays recovery. The recommended invariant `sweeper_interval ≤ lease_ttl` is retained **only as an operational recovery-latency guard** (a startup warning, not a fail-closed rejection). The 120s/30s/30s defaults, the startup sweep, and `heartbeat ≤ lease TTL / 3` are unchanged. The §9 R4-3 historical record is annotated (superseded in part; see R5-5) rather than rewritten. | None; this narrows a validation rule without touching the contract. |
 | R5-6 | Full-document consistency audit requested alongside R5-1…R5-5. | Audit performed and recorded in §8 (Revision 5 verification): §2.7, §2.8, §2.8.7, §2.14, §2.16, §2.20, §4.1, §4.6, §4.8, §5.1–§5.13, §6.1, §7, §9 — no recommendation was converted to an approval; PD-28 remains a recommendation; ADR-006 remains operator-authorized with the §4.8 change list; E1's dependency column carries the §5.2 retention/index decision; P4f authorization remains a separate act; synchronous `POST .../index` compatibility remains mandatory; the §7 checklist now references Revision 5. OD-8 (APPROVED), OD-9 (DEFERRED), PD-6, PD-25, MBR-01…MBR-11, and the incremental-indexing §7.6 deletion rule are untouched. | None. |
+
+### Revision 6 findings (2026-12-28, review of `6b8f7c8`)
+
+| # | Finding | Resolution (section) | Remaining limitation |
+| --- | --- | --- | --- |
+| R6-1 | §5.2 pruning eligibility was a **denylist**: the recommended query deleted every event type not on a list of terminal classes (`event_type NOT IN ('JobSucceeded', 'JobFailed', 'JobCancelled')`), which made any event type introduced later — and every existing non-terminal class (`JobSubmitted`, `JobStarted`, `JobAttemptFailed`, `JobRecovered`, `JobCancelRequested`) — prunable **by default**. For a catalog that is extended additively (§2.3) this is a fail-open default that silently turns schema evolution into data loss. | §5.2 eligibility changed to an **explicit prunable allowlist**: the example query now selects `event_type IN ('JobProgress')` (the recommended initial allowlist); unknown and future event types are retained by default; making any other type prunable requires an explicit retention-policy decision (part of the §5.2 owner decision, not an implementation detail). §2.13, §4.1 (the `created_at` note corrected — the pruning query is run-driven and carries no `created_at` predicate), §4.6, and §4.7 item 4 aligned with allowlist semantics. The 30-day default, terminal-completion anchoring (`COALESCE(finished_at, updated_at)`), permanent retention of run rows + terminal events, the bounded-batch structure, and the no-new-index analysis (run-driven query; `UNIQUE (job_id, sequence)` suffices; `(job_id, created_at)` remains retracted) are unchanged. | The retention policy itself (window, allowlist membership) remains the **open** §5.2 E0 owner decision — nothing here is approved; whether non-terminal classes are pruned at all is still subject to that decision. |
+| R6-2 | §5.4 listed connection-level PostgreSQL failures (SQLSTATE class `08`) as retryable candidates without distinguishing **uncertain transaction outcomes**: a connection failure after COMMIT was sent does not prove rollback, so a bare "retry on `08`" could re-execute an operation that had already committed or mask a committed state change. | §5.4 gains an **uncertain PostgreSQL transaction-outcome protocol** (an implementation requirement attached to the recommendation, not a new decision): confirmed rollback, confirmed commit, and unknown outcome are distinguished; unknown-outcome failures must not trigger a blind retry or blind re-queue; reconciliation uses a fresh connection and durable, operation-specific evidence — every field already exists in §4.1 / `0001_baseline` (`status`, `attempt`, `lease_epoch`, `worker_id`, `last_sequence`, `job_events` under `UNIQUE (job_id, sequence)`, `code_chunks` per `run_id`), so **no new column, index, or migration is introduced**; no single field is a universal outcome oracle; reconciliation reuses the existing guarantees (conditional transition UPDATEs, `UNIQUE (job_id, sequence)`, lease fencing, the fenced chunk-write transaction, idempotent submit); when the outcome cannot be determined the worker yields to the existing lease-recovery sweep (§2.8.6) instead of inventing a rollback; class `08` is retryable **only under this protocol**. §2.8.7 and §2.16 cross-referenced; §4.7 item 9 adds the test; §6.1 E4 acceptance criteria updated. The classification list, constants, attempt counting (claim-only increment), backoff via `next_attempt_at`, and the never-extended absolute deadline are unchanged. | The classification list and backoff constants remain the open E0/§5.4 owner decision; the protocol narrows *how* class `08` is retried without changing *what* is retryable. |
+| R6-3 | Both clarifications touched cross-referenced sections (§2.13, §2.16, §2.8.7, §4.1, §4.6, §4.7, §6.1, §7, header), where an inconsistency would reintroduce the kind of contradiction R5-6 audited. | Cross-section consistency audit performed and recorded in §8 (Revision 6 verification): §5.2 ↔ §2.13 ↔ §4.1 ↔ §4.6 ↔ §6.1 (E0/E1/E7) ↔ §7 agree on allowlist semantics; §5.4 ↔ §2.8.7 ↔ §2.16 ↔ §4.7 item 9 ↔ §6.1 E4 agree that class `08` is retryable only under the uncertain-outcome protocol; no `NOT IN` pruning predicate remains anywhere in the document; the revision history (header, §8, §9) describes both clarifications. | None. |
 
 ---
 
