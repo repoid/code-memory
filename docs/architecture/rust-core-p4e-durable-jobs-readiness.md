@@ -3,11 +3,19 @@
 **Stage:** P4e — Shared Application Events and Durable Asynchronous Job Architecture
 (pre-implementation design and readiness review).
 
-**Status:** **Documentation-only.** This document records a verified repository review, a
-detailed proposed design, unresolved decisions, and an implementation plan. It authorizes
-nothing: no implementation, no migration, no schema change, and no owner-decision status
-change was performed. Every **Recommendation** below is not binding until the owner
-approves it; every **Open** item is undecided.
+**Status:** **Documentation-only.** This document records the P4e design, approved
+decisions, unresolved decisions, and implementation readiness. **E0-1 (§5.1 event
+coalescing) is explicitly decided and approved** — recorded as an explicit owner decision
+in Revision 12 (2026-12-28; §5.1 decision record) — and is the **only** approved item;
+the approval covers the design only and authorizes no implementation. The other seven E0
+decisions (§5.2 retention, §5.3 payload cap, §5.4 retry policy, §5.6 cancellation race,
+§5.7 idempotency scope, §5.12 outbox disposition, §5.13 gate strictness/deploy strategy)
+remain **open**, and **E0 is not complete**. Every other **Recommendation** below remains
+non-binding unless the owner explicitly approves it; every other **Open** item is
+undecided. This document authorizes nothing: **no implementation is authorized, no
+migration creation or execution is authorized, no schema or index change is authorized, no
+ADR-006 action is authorized, and E1–E7 and P4f remain unauthorized unless separately
+approved.**
 
 **Date:** 2026-12-27
 **Revision 2:** 2026-12-27 — documentation-only design correction after owner review
@@ -280,6 +288,27 @@ other owner-decision status changed; E0 is not complete and E1–E7/P4f are not 
 The decision is recorded in §5.1 (decision record; §2.3, §2.10, §2.14, §4.1, §5 intro,
 §6.1 E0 row, and §7 checklist status lines updated) and verified in §8 (Revision 12
 verification entry).
+**Revision 13:** 2026-12-28 — documentation-only present-tense status consistency
+correction following the Revision 12 E0-1 owner decision. The opening **Status** paragraph
+was stale: it still said "no owner-decision status change was performed" and that every
+Recommendation is non-binding without exception. It now precisely states: E0-1 (§5.1) is
+explicitly decided and approved (Revision 12 decision record) and is the only approved
+item; the other seven E0 decisions remain open; E0 is not complete; every other
+Recommendation remains non-binding unless explicitly approved by the owner; no
+implementation, migration creation/execution, schema/index change, or ADR-006 action is
+authorized; E1–E7 and P4f remain unauthorized unless separately approved. The E0-1
+decision authorizes no implementation. A present-tense consistency audit found no other
+global status statement contradicting Revision 12: §6.3 ("this document does not
+authorize … any owner-decision status change") remains accurate because the E0-1 approval
+was made by the owner, not by this document; the legend, §7 authorization-act
+distinction, and all historical Revision 2–12 records are unchanged and accurate. The
+Revision 12 approval basis, the E0-1 decision record, the three approved E0-1 choices, the
+seven open E0 decisions, the Revision 11 performance qualifications, and all technical
+architecture/schema proposals are untouched. Baseline re-verified at revision time: git
+`main` @ `def5bd2` (`docs: record approved P4e E0-1 owner decision (Revision 12)`), clean
+working tree, `HEAD == origin/main`. No Rust source, Python source, migration, schema, or
+infra changed; no other owner-decision status changed; E0 is not complete and E1–E7/P4f
+are not authorized. The correction is recorded in §8 (Revision 13 verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -3124,6 +3153,40 @@ Verified against `main` @ `2454d62` at authoring time:
   PD-26…PD-29, MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing
   §7.6 deletion rule are untouched.
 - Revision 12 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.**
+
+**Revision 13 verification (2026-12-28, baseline `def5bd2`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == def5bd2`
+  (`docs: record approved P4e E0-1 owner decision (Revision 12)`), clean working tree;
+  `git fetch` confirmed the remote had not advanced.
+- **Opening Status paragraph corrected.** The stale blanket wording ("no owner-decision
+  status change was performed"; "Every **Recommendation** below is not binding until the
+  owner approves it; every **Open** item is undecided") is replaced with a precise
+  present-tense status: E0-1 (§5.1) decided and approved (Revision 12 decision record) as
+  the only approved item; the other seven E0 decisions open; E0 not complete; every other
+  Recommendation non-binding unless explicitly approved by the owner; no implementation,
+  migration creation/execution, schema/index change, or ADR-006 action authorized; E1–E7
+  and P4f unauthorized unless separately approved; the E0-1 decision authorizes no
+  implementation.
+- **Present-tense consistency audit result.** No other global present-tense statement
+  contradicts Revision 12. Checked: the legend (label definitions — still accurate); §6.3
+  "This document does not authorize … any owner-decision status change" (accurate — the
+  E0-1 approval was made by the owner, not by this document); §7 authorization-act
+  distinction and "Approving the design does not authorize implementation" (accurate);
+  the §5 intro exception (Revision 12); every "E0-1 remains OPEN / nothing is approved"
+  occurrence is a historical Revision 8–11 header note or §8 verification entry, preserved
+  verbatim; §9 findings unchanged. No additional correction was required.
+- **Unchanged:** the Revision 12 approval basis; the E0-1 decision record and its three
+  approved choices; the seven open E0 decisions (§5.2, §5.3, §5.4, §5.6, §5.7, §5.12,
+  §5.13); the Revision 11 performance qualifications; all technical architecture and
+  schema proposals; all historical Revision 2–12 records.
+- **No authorization added.** No E0-2…E0-8 decision, no P4e implementation, no migration
+  creation or execution, no schema/index change, no ADR-006 action, no E1–E7, no P4f
+  authorization. PD-6, PD-25, PD-26…PD-29, MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED,
+  and the incremental-indexing §7.6 deletion rule untouched.
+- Revision 13 changed **only** this documentation file. **No Rust source, Python source,
   Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
   Compose, or Dashboard artifact was created, modified, or executed.**
 
