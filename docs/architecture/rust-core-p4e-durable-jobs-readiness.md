@@ -220,6 +220,35 @@ clean working tree, `HEAD == origin/main`. No Rust source, Python source, migrat
 schema, infra, or owner-decision status changed; no recommendation became approved; E0
 is not complete and E1/E3/E4/P4f are not authorized. The correction is recorded in §8
 (Revision 10 verification entry).
+**Revision 11:** 2026-12-28 — documentation-only conditional-finiteness correction to the
+**E0-1 rate-check scan-cost analysis**, resolving the last logical inconsistency left by
+Revision 10: §5.1's "What remains firm" paragraph still asserted that "the whole span is
+finite for any finite configured `max_attempts`" while repeated cancellation events
+remained potentially unbounded until the E0-5 decision. **E0-1 remains OPEN; nothing is
+approved.** Correction: the complete-span finiteness claim is now explicitly conditional
+on the two possible E0-5 outcomes — **(A)** if only the false→true cancellation
+transition emits `JobCancelRequested`, cancellation events are bounded to at most one
+per job and, with a finite configured `max_attempts`, the whole event span is finite
+under the documented catalog; **(B)** if every accepted repeated request emits
+`JobCancelRequested`, their count is not bounded by the current contract, a finite
+`max_attempts` does not establish a finite upper bound for the complete event span, and
+the query's worst-case scan length remains unbounded by the current documented contract.
+Neither outcome is assumed; E0-5 and §5.4 remain undecided, idempotency is not assumed,
+and the finite per-job configured `max_attempts` / recommended default of 3 / no
+approved global upper bound distinction is preserved. A consistency audit found **no
+other statement unconditionally claiming a bounded or finite complete scan span** while
+repeated-cancellation behavior remains unresolved (§2.9, §2.3, §2.14, §5.6, and the
+Revision 10 §8 entry already qualify it; the Revision 8/9 §8 records are historical and
+already annotated). The recommended Option B policy, the ≤1 emitted `JobProgress` per
+job per second bound, strong lock-scoped enforcement, `clock_timestamp()` semantics,
+heartbeat updates under suppression, fencing and sequence allocation, terminal-counter
+semantics, the existing index analysis, and the candidate index comparison are all
+unchanged. Baseline re-verified at revision time: git `main` @ `7db1c00`
+(`docs: qualify P4e E0-1 rate-check scan cost (Revision 10, still open)`), clean working
+tree, `HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
+owner-decision status changed; no recommendation became approved; E0 is not complete and
+E1/E3/E4/P4f are not authorized. The correction is recorded in §8 (Revision 11
+verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -1891,7 +1920,26 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
 
       What remains firm under both open items: suppressed progress reports are not
       inserted at all, so quiet periods add no rows; terminal events are emitted once;
-      and the whole span is finite for any finite configured `max_attempts`. This is
+      and the **lifecycle-event contribution** to the span (`JobStarted` per claim,
+      `JobAttemptFailed` **or** `JobRecovered` per re-queue, terminal event once) is
+      finite for any finite configured `max_attempts`. **Whether the complete event
+      span is finite is conditional on the undecided E0-5 outcome (corrected in
+      Revision 11 — Revision 10 left this sentence unconditional):**
+
+      - **Outcome A — only the false→true cancellation transition emits
+        `JobCancelRequested`:** cancellation events are bounded to at most one per job,
+        and with a finite configured `max_attempts` the whole event span is finite
+        under the documented event catalog.
+      - **Outcome B — every accepted repeated cancellation request emits
+        `JobCancelRequested`:** their count is not bounded by the current contract; a
+        finite `max_attempts` does **not** establish a finite upper bound for the
+        complete event span, and the query's worst-case scan length remains
+        **unbounded by the current documented contract**.
+
+      Neither outcome is assumed — E0-5 semantics are undecided, idempotency is not
+      assumed, and the per-job `max_attempts` distinction above (finite per-job
+      configured limit; recommended default 3; no approved global upper bound; §5.4
+      open) applies identically under both outcomes. This is
       still **reasoning, not a benchmark**: no performance measurement exists, and none
       is claimed. The rate-check performance estimate therefore explicitly depends on
       three open items: (1) the §5.6 (E0-5) cancellation-event
@@ -2896,6 +2944,53 @@ Verified against `main` @ `2454d62` at authoring time:
   schema authorization was performed; no owner decision (E0-5, §5.4, or any future index)
   was made.
 - Revision 10 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
+  MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6
+  deletion rule untouched).
+
+**Revision 11 verification (2026-12-28, baseline `7db1c00`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == 7db1c00`
+  (`docs: qualify P4e E0-1 rate-check scan cost (Revision 10, still open)`), clean
+  working tree; `git fetch` confirmed the remote had not advanced.
+- **Conditional scan-bound correction (§5.1).** Revision 10 qualified the two span
+  terms (repeated cancellation events; per-job attempt bound) but left the closing
+  "What remains firm" paragraph asserting that "the whole span is finite for any finite
+  configured `max_attempts`" — too strong while repeated `JobCancelRequested` emission
+  remains unresolved. The paragraph now distinguishes the finite **lifecycle-event
+  contribution** (finite for any finite configured `max_attempts`) from the
+  **complete-span finiteness claim**, which is explicitly conditional on the two E0-5
+  outcomes: **(A)** false→true-only emission → at most one `JobCancelRequested` per job
+  → whole span finite under the documented catalog for any finite configured
+  `max_attempts`; **(B)** per-request emission → count not bounded by the current
+  contract → finite `max_attempts` does **not** establish a finite upper bound for the
+  complete event span and the worst-case scan length remains unbounded by the current
+  documented contract. Neither outcome is assumed; no idempotency is presumed; the
+  per-job `max_attempts` distinction (finite per-job configured limit; recommended
+  default 3; possible per-job override; no approved global upper bound; §5.4 open) is
+  restated as applying under both outcomes.
+- **Consistency audit result.** No other statement unconditionally claims the complete
+  scan span is finite or bounded: §2.9 "Repeated cancel requests (unspecified)", §2.3's
+  annotated `JobCancelRequested` catalog row, §2.14's annotated "Cancel request" row,
+  §5.6's repeated-request scope bullet, and the Revision 10 §8 entry all already
+  qualify the behavior as unresolved. The Revision 9 §8 query-audit bullet retains its
+  Revision 10 superseded-in-part annotation; Revision 8/9 header records are historical
+  and unaltered. The Revision 10 header note's phrase "directly bounds (or fails to
+  bound)" already describes the conditional and was left unchanged.
+- **Unchanged guarantees.** The recommended Option B policy; `JobProgress`-only
+  coalescing; the ≤1 emitted `JobProgress` per job per second bound; strong lock-scoped
+  rate enforcement; the `clock_timestamp()` rate-predicate and insertion contract
+  (evaluated after acquiring the job-row lock); heartbeat updates under suppression;
+  fencing (§2.8.3) and sequence allocation (§2.11); terminal-counter semantics (§2.10,
+  §2.14); the existing `UNIQUE (job_id, sequence)` index analysis; and the two
+  conceptual candidate-index comparisons are all unchanged.
+- **E0-1 remains OPEN.** This correction is a consistency fix to a recommendation's
+  reasoning, not an approval; E0 is not complete; E1/E3/E4/P4f are not authorized; E0-5
+  (§5.6) and §5.4 remain undecided; no index, schema, or migration decision was made or
+  adopted.
+- Revision 11 changed **only** this documentation file. **No Rust source, Python source,
   Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
   Compose, or Dashboard artifact was created, modified, or executed.** No migration was
   written or run; no owner-decision status changed (PD-6, PD-25, PD-26…PD-29,
