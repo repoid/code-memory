@@ -102,6 +102,25 @@ re-verified at revision time: git `main` @ `6b8f7c8`
 owner-decision status changed; OD-8, OD-9, PD-6, PD-25, PD-26…PD-29, MBR-01…MBR-11, and
 the incremental-indexing §7.6 deletion rule are unchanged. The findings are recorded in
 §9 (Revision 6 subsection).
+**Revision 7:** 2026-12-28 — documentation-only factual correction of baseline-schema
+attribution. The Revision 6 wording attributed **every** uncertain-transaction
+reconciliation evidence field to `0001_baseline`; inspection of
+`services/code-memory/alembic/versions/0001_baseline.py` shows that of the named
+evidence only `indexing_runs.status` and `code_chunks.run_id` exist in `0001_baseline`,
+while `indexing_runs.attempt`, `lease_epoch`, `worker_id`, `last_sequence`, and the
+`job_events` table are introduced by the proposed `0002_durable_job_events` schema in
+§4.1. §5.4 item 8, the §8 Revision 6 verification bullet, and §9 R6-2 are corrected to
+distinguish the two levels. The technical conclusion is **unchanged**: the
+uncertain-outcome protocol requires no additional migration or schema beyond the
+already proposed §4.1 / `0002` design, and no reconciliation requirement is weakened
+(fresh connection for unknown outcomes; durable operation-specific evidence; no
+universal status-field oracle; no blind retry or re-queue; existing fencing and
+idempotency guarantees remain mandatory; lease recovery remains the safe fallback).
+Baseline re-verified at revision time: git `main` @ `2479d4c`
+(`docs: clarify P4e retention and retry outcomes`), clean working tree,
+`HEAD == origin/main`. No Rust source, Python source, migration, schema, infra, or
+owner-decision status changed; no recommendation became approved. The correction is
+recorded in §8 (Revision 7 verification entry).
 **Baseline verified at original authoring time:** git `main` @ `2454d62` (`test: make
 transport conformance cleanup failure-safe`), clean working tree, no untracked files,
 `HEAD == origin/main`. §1's source facts were re-confirmed unchanged at `ceb74c4`
@@ -1819,9 +1838,13 @@ author's recommendation, and the cost of postponing. **Recommendations are not a
      non-retryable; unknown errors fail closed; cancellation and deadline exhaustion
      remain terminal; attempts increment only at claim (§2.8.2); backoff uses
      `next_attempt_at`; the absolute deadline is never extended.
-  8. **No new schema is introduced by this clarification.** Every evidence field named
-     in item 3 already exists in §4.1 / `0001_baseline` (`status`, `attempt`,
-     `lease_epoch`, `worker_id`, `last_sequence`, `job_events`, `code_chunks`). If a
+  8. **No additional schema is required beyond the already proposed §4.1 /
+     `0002_durable_job_events` design.** The evidence fields named in item 3 are split
+     across two schema levels: `indexing_runs.status` and per-`run_id` `code_chunks`
+     rows already exist in `0001_baseline`; `indexing_runs.attempt`, `lease_epoch`,
+     `worker_id`, `last_sequence`, and the `job_events` table under
+     `UNIQUE (job_id, sequence)` are introduced by the proposed `0002` migration in
+     §4.1. The protocol itself introduces no further column, index, or migration. If a
      future operation's evidence would require additional schema or a materially
      different protocol, that operation must document the gap and stop rather than
      invent an implementation or add a column solely for this clarification.
@@ -2267,9 +2290,15 @@ Verified against `main` @ `2454d62` at authoring time:
   semantics; no `NOT IN` pruning predicate remains anywhere in the document.
 - §5.4 uncertain-outcome protocol checked against the schema: every evidence field
   named (`status`, `attempt`, `lease_epoch`, `worker_id`, `last_sequence`, `job_events`
-  under `UNIQUE (job_id, sequence)`, `code_chunks` per `run_id`) exists in §4.1 /
-  `0001_baseline`, so no new column, index, or migration is introduced; no
-  operation-specific evidence gap was found in the current design. The classification
+  under `UNIQUE (job_id, sequence)`, `code_chunks` per `run_id`) is provided by the
+  proposed §4.1 `0002_durable_job_events` design, so no additional column, index, or
+  migration is introduced beyond that migration — `indexing_runs.status` and per-`run_id`
+  `code_chunks` already exist in `0001_baseline`, while `attempt`, `lease_epoch`,
+  `worker_id`, `last_sequence`, and `job_events` are part of the proposed `0002` schema
+  (the original Revision 6 wording attributed all of these fields to `0001_baseline`;
+  that attribution was factually wrong and is corrected here, in §5.4 item 8, and in
+  §9 R6-2 — see the Revision 7 entry below); no operation-specific evidence gap was
+  found in the current design. The classification
   is unchanged (`40001`/`40P01` retryable; classes `23`/`22`/`42` and all unlisted
   classes non-retryable; unknown errors fail closed; cancellation and deadline
   exhaustion terminal; attempt increments only at claim; backoff via `next_attempt_at`;
@@ -2286,6 +2315,43 @@ Verified against `main` @ `2454d62` at authoring time:
   MBR-01…MBR-11, OD-8 APPROVED, OD-9 DEFERRED, and the §7.6 deletion rule untouched);
   no recommendation was converted to an approval; no E-task, migration, infrastructure,
   or P4f work was performed.
+
+**Revision 7 verification (2026-12-28, baseline `2479d4c`):**
+
+- Git state re-verified before editing: `HEAD == origin/main == 2479d4c`
+  (`docs: clarify P4e retention and retry outcomes`), clean working tree, no untracked
+  files; `git fetch` confirmed the remote had not advanced.
+- The `0001_baseline` migration
+  (`services/code-memory/alembic/versions/0001_baseline.py`) was inspected directly.
+  Confirmed present in `0001_baseline`: `indexing_runs.status` (with
+  `ck_indexing_runs_status`, `uq_indexing_runs_active`) and `code_chunks.run_id` (with
+  `uq_code_chunks_run_ordinal` and the run-provenance FK). Confirmed **absent** from
+  `0001_baseline`: `indexing_runs.attempt`, `lease_epoch`, `worker_id`,
+  `last_sequence` (and every other §4.1 extended column), and the `job_events` table —
+  all introduced only by the proposed `0002_durable_job_events` migration in §4.1.
+- The Revision 6 attribution error was located and corrected in three places: §5.4 item
+  8, the §8 Revision 6 verification bullet above, and §9 R6-2. Each now distinguishes
+  the fields already present in `0001_baseline` from those in the proposed §4.1 /
+  `0002` schema, and states that the uncertain-outcome protocol requires **no
+  additional** migration or schema beyond the already proposed `0002` design.
+- Technical conclusions preserved: the reconciliation requirements are unchanged
+  (fresh connection for unknown transaction outcomes; durable, operation-specific
+  evidence; no universal status-field outcome oracle; no blind retry or blind re-queue;
+  existing fencing and idempotency guarantees remain mandatory; lease recovery remains
+  the safe fallback when the outcome cannot be conclusively determined; class `08`
+  remains retryable only under the protocol).
+- Consistency review passed: §4.1 contains all fields the protocol names; §4.8 still
+  lists the complete ADR-006 migration scope (items 1–4); §6.1 E1 still depends on E0
+  (final column list incl. `next_attempt_at`; §5.2 retention policy and pruning-index
+  shape; §5.13 deploy strategy) plus separate ADR-006 authorization; E0-4 remains a
+  behavior/retry-policy decision, not a schema-shape decision; no recommendation became
+  approved; Revision 6's technical conclusions are intact.
+- Revision 7 changed **only** this documentation file. **No Rust source, Python source,
+  Cargo manifest, proto, OpenAPI document, SQL migration, database, Qdrant, Redis,
+  Compose, or Dashboard artifact was created, modified, or executed.** No migration was
+  written or run; no E-task, migration, infrastructure, or P4f work was started; no
+  owner-decision status changed (PD-6, PD-25, PD-26…PD-29, MBR-01…MBR-11, OD-8
+  APPROVED, OD-9 DEFERRED, and the incremental-indexing §7.6 deletion rule untouched).
 
 ---
 
@@ -2356,7 +2422,7 @@ checklist extended (state-machine confirmation, §5.13, Qdrant limitation acknow
 | # | Finding | Resolution (section) | Remaining limitation |
 | --- | --- | --- | --- |
 | R6-1 | §5.2 pruning eligibility was a **denylist**: the recommended query deleted every event type not on a list of terminal classes (`event_type NOT IN ('JobSucceeded', 'JobFailed', 'JobCancelled')`), which made any event type introduced later — and every existing non-terminal class (`JobSubmitted`, `JobStarted`, `JobAttemptFailed`, `JobRecovered`, `JobCancelRequested`) — prunable **by default**. For a catalog that is extended additively (§2.3) this is a fail-open default that silently turns schema evolution into data loss. | §5.2 eligibility changed to an **explicit prunable allowlist**: the example query now selects `event_type IN ('JobProgress')` (the recommended initial allowlist); unknown and future event types are retained by default; making any other type prunable requires an explicit retention-policy decision (part of the §5.2 owner decision, not an implementation detail). §2.13, §4.1 (the `created_at` note corrected — the pruning query is run-driven and carries no `created_at` predicate), §4.6, and §4.7 item 4 aligned with allowlist semantics. The 30-day default, terminal-completion anchoring (`COALESCE(finished_at, updated_at)`), permanent retention of run rows + terminal events, the bounded-batch structure, and the no-new-index analysis (run-driven query; `UNIQUE (job_id, sequence)` suffices; `(job_id, created_at)` remains retracted) are unchanged. | The retention policy itself (window, allowlist membership) remains the **open** §5.2 E0 owner decision — nothing here is approved; whether non-terminal classes are pruned at all is still subject to that decision. |
-| R6-2 | §5.4 listed connection-level PostgreSQL failures (SQLSTATE class `08`) as retryable candidates without distinguishing **uncertain transaction outcomes**: a connection failure after COMMIT was sent does not prove rollback, so a bare "retry on `08`" could re-execute an operation that had already committed or mask a committed state change. | §5.4 gains an **uncertain PostgreSQL transaction-outcome protocol** (an implementation requirement attached to the recommendation, not a new decision): confirmed rollback, confirmed commit, and unknown outcome are distinguished; unknown-outcome failures must not trigger a blind retry or blind re-queue; reconciliation uses a fresh connection and durable, operation-specific evidence — every field already exists in §4.1 / `0001_baseline` (`status`, `attempt`, `lease_epoch`, `worker_id`, `last_sequence`, `job_events` under `UNIQUE (job_id, sequence)`, `code_chunks` per `run_id`), so **no new column, index, or migration is introduced**; no single field is a universal outcome oracle; reconciliation reuses the existing guarantees (conditional transition UPDATEs, `UNIQUE (job_id, sequence)`, lease fencing, the fenced chunk-write transaction, idempotent submit); when the outcome cannot be determined the worker yields to the existing lease-recovery sweep (§2.8.6) instead of inventing a rollback; class `08` is retryable **only under this protocol**. §2.8.7 and §2.16 cross-referenced; §4.7 item 9 adds the test; §6.1 E4 acceptance criteria updated. The classification list, constants, attempt counting (claim-only increment), backoff via `next_attempt_at`, and the never-extended absolute deadline are unchanged. | The classification list and backoff constants remain the open E0/§5.4 owner decision; the protocol narrows *how* class `08` is retried without changing *what* is retryable. |
+| R6-2 | §5.4 listed connection-level PostgreSQL failures (SQLSTATE class `08`) as retryable candidates without distinguishing **uncertain transaction outcomes**: a connection failure after COMMIT was sent does not prove rollback, so a bare "retry on `08`" could re-execute an operation that had already committed or mask a committed state change. | §5.4 gains an **uncertain PostgreSQL transaction-outcome protocol** (an implementation requirement attached to the recommendation, not a new decision): confirmed rollback, confirmed commit, and unknown outcome are distinguished; unknown-outcome failures must not trigger a blind retry or blind re-queue; reconciliation uses a fresh connection and durable, operation-specific evidence — every field is provided by the proposed §4.1 `0002_durable_job_events` design (`status` and per-`run_id` `code_chunks` already exist in `0001_baseline`; `attempt`, `lease_epoch`, `worker_id`, `last_sequence`, and `job_events` under `UNIQUE (job_id, sequence)` are part of the proposed `0002` schema), so **no additional column, index, or migration is introduced beyond the already proposed `0002` migration** (attribution to `0001_baseline` corrected in Revision 7 — see §8); no single field is a universal outcome oracle; reconciliation reuses the existing guarantees (conditional transition UPDATEs, `UNIQUE (job_id, sequence)`, lease fencing, the fenced chunk-write transaction, idempotent submit); when the outcome cannot be determined the worker yields to the existing lease-recovery sweep (§2.8.6) instead of inventing a rollback; class `08` is retryable **only under this protocol**. §2.8.7 and §2.16 cross-referenced; §4.7 item 9 adds the test; §6.1 E4 acceptance criteria updated. The classification list, constants, attempt counting (claim-only increment), backoff via `next_attempt_at`, and the never-extended absolute deadline are unchanged. | The classification list and backoff constants remain the open E0/§5.4 owner decision; the protocol narrows *how* class `08` is retried without changing *what* is retryable. |
 | R6-3 | Both clarifications touched cross-referenced sections (§2.13, §2.16, §2.8.7, §4.1, §4.6, §4.7, §6.1, §7, header), where an inconsistency would reintroduce the kind of contradiction R5-6 audited. | Cross-section consistency audit performed and recorded in §8 (Revision 6 verification): §5.2 ↔ §2.13 ↔ §4.1 ↔ §4.6 ↔ §6.1 (E0/E1/E7) ↔ §7 agree on allowlist semantics; §5.4 ↔ §2.8.7 ↔ §2.16 ↔ §4.7 item 9 ↔ §6.1 E4 agree that class `08` is retryable only under the uncertain-outcome protocol; no `NOT IN` pruning predicate remains anywhere in the document; the revision history (header, §8, §9) describes both clarifications. | None. |
 
 ---
